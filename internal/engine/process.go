@@ -4,95 +4,110 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"sync"
 	"syscall"
 	"time"
 )
 
-// RingLogBuffer реализует потокобезопасный кольцевой буфер для сбора логов процесса без переполнения памяти
-type RingLogBuffer struct {
-	mu  sync.Mutex
-	buf []byte
-	max int
+type ProcessManager struct {
+	cmd       *exec.Cmd
+	configDir string
+	mu        sync.Mutex
+	running   bool
 }
 
-func NewRingLogBuffer(max int) *RingLogBuffer {
-	if max <= 0 {
-		max = 64 * 1024 // 64 КБ по умолчанию
+func NewProcessManager(configDir string) *ProcessManager {
+	return &ProcessManager{
+		configDir: configDir,
 	}
-	return &RingLogBuffer{buf: make([]byte, 0, max), max: max}
 }
 
-func (r *RingLogBuffer) Write(p []byte) (n int, err error) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	n = len(p)
-	if n >= r.max {
-		r.buf = append(r.buf[:0], p[n-r.max:]...)
-		return n, nil
-	}
-	overflow := len(r.buf) + n - r.max
-	if overflow > 0 {
-		r.buf = r.buf[overflow:]
-	}
-	r.buf = append(r.buf, p...)
-	return n, nil
-}
+func (p *ProcessManager) Start(ctx context.Context) error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 
-func (r *RingLogBuffer) String() string {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return string(r.buf)
-}
-
-// NewIsolatedCmd создает процесс с изоляцией группы процессов (Setpgid) и завершением при гибели родителя
-func NewIsolatedCmd(ctx context.Context, binPath string, args ...string) *exec.Cmd {
-	cmd := exec.CommandContext(ctx, binPath, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid:   true,
-		Pdeathsig: syscall.SIGKILL,
-	}
-	return cmd
-}
-
-// TerminateCmd гарантирует остановку всей группы процессов (PGID):
-// 1. Посылает SIGTERM группе процессов (-pid).
-// 2. Ожидает завершения до 2 секунд (или до отмены ctx).
-// 3. При зависании применяет жесткий SIGKILL (-pid) и освобождает дескриптор.
-func TerminateCmd(ctx context.Context, cmd *exec.Cmd) error {
-	if cmd == nil || cmd.Process == nil {
+	if p.running {
 		return nil
 	}
 
-	pid := cmd.Process.Pid
-	done := make(chan error, 1)
+	configPath := filepath.Join(p.configDir, "xray.json")
+	if _, err := os.Stat(configPath); os.IsNotExist(err) {
+		return fmt.Errorf("xray config not found: %s", configPath)
+	}
+
+	// Валидация конфигурации перед стартом
+	testCmd := exec.Command("xray", "run", "-test", "-c", configPath)
+	if out, err := testCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("xray config validation failed: %w (out: %s)", err, string(out))
+	}
+
+	cmd := exec.CommandContext(ctx, "xray", "run", "-c", configPath)
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid: true,
+	}
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("failed to start xray: %w", err)
+	}
+
+	p.cmd = cmd
+	p.running = true
+	log.Printf("[engine-process] Xray core started successfully (PID: %d)", cmd.Process.Pid)
+
 	go func() {
-		done <- cmd.Wait()
+		_ = cmd.Wait()
+		p.mu.Lock()
+		p.running = false
+		p.cmd = nil
+		p.mu.Unlock()
+		log.Printf("[engine-process] Xray core stopped")
 	}()
 
-	// 1. Отправляем SIGTERM группе процессов и основному процессу
-	_ = syscall.Kill(-pid, syscall.SIGTERM)
-	_ = cmd.Process.Signal(syscall.SIGTERM)
+	return nil
+}
 
-	// 2. Ожидаем штатного завершения
-	select {
-	case <-done:
+func (p *ProcessManager) Stop() error {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if !p.running || p.cmd == nil || p.cmd.Process == nil {
 		return nil
-	case <-time.After(2 * time.Second):
-	case <-ctx.Done():
 	}
 
-	// 3. Форсируем SIGKILL группе процессов
-	_ = syscall.Kill(-pid, syscall.SIGKILL)
-	_ = cmd.Process.Kill()
+	pgid, err := syscall.Getpgid(p.cmd.Process.Pid)
+	if err == nil {
+		_ = syscall.Kill(-pgid, syscall.SIGTERM)
+	} else {
+		_ = p.cmd.Process.Signal(syscall.SIGTERM)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		state, err := p.cmd.Process.Wait()
+		if err == nil && !state.Exited() {
+			_ = p.cmd.Process.Kill()
+		}
+		done <- err
+	}()
 
 	select {
+	case <-time.After(3 * time.Second):
+		if pgid, err := syscall.Getpgid(p.cmd.Process.Pid); err == nil {
+			_ = syscall.Kill(-pgid, syscall.SIGKILL)
+		}
 	case <-done:
-		return nil
-	case <-time.After(1 * time.Second):
-		_ = cmd.Process.Release()
-		log.Printf("[CRITICAL] Process pid %d is unresponsive to SIGKILL. Released handle.", pid)
-		return fmt.Errorf("process pid %d did not exit after SIGKILL", pid)
 	}
+
+	p.running = false
+	p.cmd = nil
+	return nil
+}
+
+func (p *ProcessManager) Restart(ctx context.Context) error {
+	_ = p.Stop()
+	time.Sleep(200 * time.Millisecond)
+	return p.Start(ctx)
 }
