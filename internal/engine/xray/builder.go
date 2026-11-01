@@ -42,7 +42,7 @@ func (b *Builder) Build(cfg *config.CheburConfig, outputPath string) error {
 
 	isGlobal := cfg.RoutingMode == "global"
 
-	// 1. Входящие соединения (Inbounds): TProxy + DNS + SOCKS
+	// 1. Inbounds: Dokodemo-door (TProxy) + DNS-in (Dnsmasq) + SOCKS
 	inbounds := []map[string]interface{}{
 		{
 			"tag":      "tproxy-in",
@@ -88,9 +88,9 @@ func (b *Builder) Build(cfg *config.CheburConfig, outputPath string) error {
 		},
 	}
 
-	// 2. Исходящие соединения (Outbounds)
+	// 2. Outbounds: Сборка прокси-нод
 	var outbounds []map[string]interface{}
-	var allNodeTags []string
+	var proxyTags []string
 
 	groupRegexMap := make(map[string][]*regexp.Regexp)
 	for _, ng := range cfg.NodeGroups {
@@ -117,10 +117,10 @@ func (b *Builder) Build(cfg *config.CheburConfig, outputPath string) error {
 			continue
 		}
 		outbounds = append(outbounds, ob)
-		allNodeTags = append(allNodeTags, node.Tag)
+		proxyTags = append(proxyTags, node.Tag)
 	}
 
-	// Терминальные исходящие подключения
+	// Системные терминальные шлюзы
 	outbounds = append(outbounds,
 		map[string]interface{}{
 			"tag":      "direct-out",
@@ -152,45 +152,111 @@ func (b *Builder) Build(cfg *config.CheburConfig, outputPath string) error {
 		},
 	)
 
-	// 3. Балансировщики
+	// 3. Балансировщики и Observatory
 	var balancers []map[string]interface{}
-	balancers = append(balancers, map[string]interface{}{
-		"tag":      "auto-balancer",
-		"selector": allNodeTags,
-		"strategy": map[string]interface{}{
-			"type": "leastPing",
-		},
-	})
+	if len(proxyTags) > 0 {
+		balancers = append(balancers, map[string]interface{}{
+			"tag":      "auto-balancer",
+			"selector": proxyTags,
+			"strategy": map[string]interface{}{
+				"type": "leastPing",
+			},
+		})
 
-	for grpName, regs := range groupRegexMap {
-		var matched []string
-		for _, tag := range allNodeTags {
-			for _, re := range regs {
-				if re.MatchString(tag) {
-					matched = append(matched, tag)
-					break
+		for grpName, regs := range groupRegexMap {
+			var matched []string
+			for _, tag := range proxyTags {
+				for _, re := range regs {
+					if re.MatchString(tag) {
+						matched = append(matched, tag)
+						break
+					}
+				}
+			}
+			if len(matched) > 0 {
+				balancers = append(balancers, map[string]interface{}{
+					"tag":      grpName + "-balancer",
+					"selector": matched,
+					"strategy": map[string]interface{}{
+						"type": "leastPing",
+					},
+				})
+			}
+		}
+	}
+
+	var observatory map[string]interface{}
+	if len(proxyTags) > 0 {
+		observatory = map[string]interface{}{
+			"subjectSelector":   proxyTags,
+			"probeURL":          "http://cp.cloudflare.com/generate_204",
+			"probeInterval":     "3m",
+			"enableConcurrency": true,
+		}
+	}
+
+	// 4. Сбор всех доменов и подсетей правил
+	allTargetDomains := make(map[string]struct{})
+	allTargetSubnets := make(map[string]struct{})
+	hasDiscord := false
+	hasTelegram := false
+
+	for _, d := range cfg.CustomDomains {
+		clean := strings.TrimSpace(d)
+		if clean != "" {
+			allTargetDomains["domain:"+clean] = struct{}{}
+		}
+	}
+
+	for _, s := range cfg.CustomSubnets {
+		clean := strings.TrimSpace(s)
+		if clean != "" {
+			allTargetSubnets[clean] = struct{}{}
+		}
+	}
+
+	// Обработка наборов правил (RuleSets)
+	for _, rs := range cfg.RuleSets {
+		norm := strings.ToLower(strings.TrimSpace(rs))
+		if norm == "" {
+			continue
+		}
+		if norm == "discord" {
+			hasDiscord = true
+		}
+		if norm == "telegram" {
+			hasTelegram = true
+		}
+		// Трансляция системных наборов в geosite
+		allTargetDomains["geosite:"+norm] = struct{}{}
+
+		// Загрузка CIDR подсетей из rulesLoader
+		if b.rulesLoader != nil {
+			if subnets, err := b.rulesLoader.GetSubnets(norm); err == nil {
+				for _, sn := range subnets {
+					allTargetSubnets[sn] = struct{}{}
 				}
 			}
 		}
-		if len(matched) > 0 {
-			balancers = append(balancers, map[string]interface{}{
-				"tag":      grpName + "-balancer",
-				"selector": matched,
-				"strategy": map[string]interface{}{
-					"type": "leastPing",
-				},
-			})
+	}
+
+	if hasTelegram {
+		for _, sn := range []string{"91.108.4.0/22", "91.108.8.0/22", "91.108.12.0/22", "91.108.16.0/22", "91.108.56.0/22", "149.154.160.0/20", "149.154.164.0/22", "149.154.168.0/22", "149.154.172.0/22"} {
+			allTargetSubnets[sn] = struct{}{}
 		}
 	}
 
-	observatory := map[string]interface{}{
-		"subjectSelector":   allNodeTags,
-		"probeURL":          "http://cp.cloudflare.com/generate_204",
-		"probeInterval":     "3m",
-		"enableConcurrency": true,
+	var domainList []string
+	for d := range allTargetDomains {
+		domainList = append(domainList, d)
 	}
 
-	// 4. Правила маршрутизации (Routing)
+	var subnetList []string
+	for s := range allTargetSubnets {
+		subnetList = append(subnetList, s)
+	}
+
+	// 5. Правила маршрутизации (Routing)
 	rules := []map[string]interface{}{
 		{
 			"type":        "field",
@@ -203,14 +269,18 @@ func (b *Builder) Build(cfg *config.CheburConfig, outputPath string) error {
 			"port":        "53",
 			"outboundTag": "dns-out",
 		},
-		{
+	}
+
+	// Всегда направляем Fake-IP в активный балансировщик
+	if len(proxyTags) > 0 {
+		rules = append(rules, map[string]interface{}{
 			"type":        "field",
 			"ip":          []string{"198.18.0.0/15"},
 			"balancerTag": "auto-balancer",
-		},
+		})
 	}
 
-	// Клиентские политики
+	// Клиентские политики (ClientPolicies)
 	leasesMap := loadDHCPLeasesMap()
 	for _, cp := range cfg.ClientPolicies {
 		if !cp.Enabled || cp.Target == "" {
@@ -226,7 +296,7 @@ func (b *Builder) Build(cfg *config.CheburConfig, outputPath string) error {
 				"source":      []string{cidr},
 				"outboundTag": "direct-out",
 			})
-		} else if cp.Mode == config.ClientModeFullProxy {
+		} else if cp.Mode == config.ClientModeFullProxy && len(proxyTags) > 0 {
 			rules = append(rules, map[string]interface{}{
 				"type":        "field",
 				"source":      []string{cidr},
@@ -245,69 +315,84 @@ func (b *Builder) Build(cfg *config.CheburConfig, outputPath string) error {
 			balancerTag = rp.Outbound + "-balancer"
 		}
 
-		var domains []string
+		var rpDomains []string
 		for _, d := range rp.Domains {
 			clean := strings.TrimSpace(d)
 			if clean != "" {
-				domains = append(domains, "domain:"+clean)
+				rpDomains = append(rpDomains, "domain:"+clean)
 			}
 		}
-		if len(domains) > 0 {
+		for _, rs := range rp.RuleSets {
+			clean := strings.ToLower(strings.TrimSpace(rs))
+			if clean != "" {
+				rpDomains = append(rpDomains, "geosite:"+clean)
+			}
+		}
+		if len(rpDomains) > 0 && len(proxyTags) > 0 {
 			rules = append(rules, map[string]interface{}{
 				"type":        "field",
-				"domain":      domains,
+				"domain":      rpDomains,
 				"balancerTag": balancerTag,
 			})
 		}
 
-		var subnets []string
+		var rpSubnets []string
 		for _, s := range rp.Subnets {
 			clean := strings.TrimSpace(s)
 			if clean != "" {
-				subnets = append(subnets, clean)
+				rpSubnets = append(rpSubnets, clean)
 			}
 		}
-		if len(subnets) > 0 {
+		if len(rpSubnets) > 0 && len(proxyTags) > 0 {
 			rules = append(rules, map[string]interface{}{
 				"type":        "field",
-				"ip":          subnets,
+				"ip":          rpSubnets,
 				"balancerTag": balancerTag,
 			})
 		}
 	}
 
-	var customDomains []string
-	for _, d := range cfg.CustomDomains {
-		clean := strings.TrimSpace(d)
-		if clean != "" {
-			customDomains = append(customDomains, "domain:"+clean)
-		}
-	}
-	if len(customDomains) > 0 {
+	// Discord Voice (UDP 443, 50000:65535)
+	if hasDiscord && len(proxyTags) > 0 {
 		rules = append(rules, map[string]interface{}{
 			"type":        "field",
-			"domain":      customDomains,
+			"network":     "udp",
+			"port":        "443,50000-65535",
 			"balancerTag": "auto-balancer",
 		})
 	}
 
-	var customSubnets []string
-	for _, s := range cfg.CustomSubnets {
-		clean := strings.TrimSpace(s)
-		if clean != "" {
-			customSubnets = append(customSubnets, clean)
+	// Кастомные порты
+	if len(cfg.CustomPorts) > 0 && len(proxyTags) > 0 {
+		var portStrs []string
+		for _, p := range cfg.CustomPorts {
+			portStrs = append(portStrs, fmt.Sprintf("%d", p))
 		}
-	}
-	if len(customSubnets) > 0 {
 		rules = append(rules, map[string]interface{}{
 			"type":        "field",
-			"ip":          customSubnets,
+			"port":        strings.Join(portStrs, ","),
 			"balancerTag": "auto-balancer",
 		})
 	}
 
-	finalTag := "direct-out"
-	if isGlobal {
+	if len(domainList) > 0 && len(proxyTags) > 0 {
+		rules = append(rules, map[string]interface{}{
+			"type":        "field",
+			"domain":      domainList,
+			"balancerTag": "auto-balancer",
+		})
+	}
+
+	if len(subnetList) > 0 && len(proxyTags) > 0 {
+		rules = append(rules, map[string]interface{}{
+			"type":        "field",
+			"ip":          subnetList,
+			"balancerTag": "auto-balancer",
+		})
+	}
+
+	// Финальное правило
+	if isGlobal && len(proxyTags) > 0 {
 		rules = append(rules, map[string]interface{}{
 			"type":        "field",
 			"network":     "tcp,udp",
@@ -317,11 +402,11 @@ func (b *Builder) Build(cfg *config.CheburConfig, outputPath string) error {
 		rules = append(rules, map[string]interface{}{
 			"type":        "field",
 			"network":     "tcp,udp",
-			"outboundTag": finalTag,
+			"outboundTag": "direct-out",
 		})
 	}
 
-	// 5. Конфигурация DNS
+	// 6. DNS и FakeDNS
 	remoteServer := cfg.DNSServer
 	if remoteServer == "" {
 		remoteServer = "https://1.1.1.1/dns-query"
@@ -331,15 +416,23 @@ func (b *Builder) Build(cfg *config.CheburConfig, outputPath string) error {
 		bootstrapServer = "77.88.8.8"
 	}
 
+	var fakednsDomains []string
+	if isGlobal {
+		fakednsDomains = nil // Все домены направляются в FakeDNS
+	} else {
+		fakednsDomains = domainList
+	}
+
+	fakednsServerEntry := map[string]interface{}{
+		"address": "fakedns",
+	}
+	if len(fakednsDomains) > 0 {
+		fakednsServerEntry["domains"] = fakednsDomains
+	}
+
 	dnsServers := []interface{}{
-		map[string]interface{}{
-			"address": remoteServer,
-			"domains": customDomains,
-		},
-		map[string]interface{}{
-			"address": "fakedns",
-			"domains": customDomains,
-		},
+		fakednsServerEntry,
+		remoteServer,
 		bootstrapServer,
 	}
 
@@ -350,7 +443,7 @@ func (b *Builder) Build(cfg *config.CheburConfig, outputPath string) error {
 		"inbounds":  inbounds,
 		"outbounds": outbounds,
 		"routing": map[string]interface{}{
-			"domainStrategy": "IPIfNonMatch",
+			"domainStrategy": "AsIs",
 			"rules":          rules,
 			"balancers":      balancers,
 		},
@@ -364,7 +457,10 @@ func (b *Builder) Build(cfg *config.CheburConfig, outputPath string) error {
 			"servers":       dnsServers,
 			"queryStrategy": "UseIPv4",
 		},
-		"observatory": observatory,
+	}
+
+	if observatory != nil {
+		xrayConfig["observatory"] = observatory
 	}
 
 	data, err := json.MarshalIndent(xrayConfig, "", "  ")
@@ -396,8 +492,7 @@ func (b *Builder) buildNodeOutbound(node *config.GenericNode) (map[string]interf
 
 	proto := strings.ToLower(strings.TrimSpace(node.Protocol))
 	out := map[string]interface{}{
-		"tag":      tag,
-		"protocol": proto,
+		"tag": tag,
 	}
 
 	streamSettings := map[string]interface{}{
@@ -412,8 +507,17 @@ func (b *Builder) buildNodeOutbound(node *config.GenericNode) (map[string]interf
 		netType = "tcp"
 	}
 
+	sni := strings.TrimSpace(node.SNI)
+	if sni == "" {
+		sni = strings.TrimSpace(node.Host)
+	}
+	if sni == "" {
+		sni = addr
+	}
+
 	switch proto {
 	case "vless":
+		out["protocol"] = "vless"
 		out["settings"] = map[string]interface{}{
 			"vnext": []map[string]interface{}{
 				{
@@ -434,7 +538,7 @@ func (b *Builder) buildNodeOutbound(node *config.GenericNode) (map[string]interf
 		if sec == "reality" {
 			streamSettings["security"] = "reality"
 			streamSettings["realitySettings"] = map[string]interface{}{
-				"serverName":  strings.TrimSpace(node.SNI),
+				"serverName":  sni,
 				"publicKey":   strings.TrimSpace(node.PublicKey),
 				"shortId":     strings.TrimSpace(node.ShortID),
 				"fingerprint": strings.TrimSpace(node.Fingerprint),
@@ -442,7 +546,7 @@ func (b *Builder) buildNodeOutbound(node *config.GenericNode) (map[string]interf
 		} else if sec == "tls" {
 			streamSettings["security"] = "tls"
 			streamSettings["tlsSettings"] = map[string]interface{}{
-				"serverName":    strings.TrimSpace(node.SNI),
+				"serverName":    sni,
 				"allowInsecure": node.Insecure,
 			}
 		}
@@ -462,40 +566,35 @@ func (b *Builder) buildNodeOutbound(node *config.GenericNode) (map[string]interf
 		}
 
 	case "hysteria2", "hy2", "hysteria":
-		out["protocol"] = "hysteria"
 		password := node.Password
 		if password == "" {
 			password = node.UUID
 		}
 
+		// Спецификация Project X: protocol="hysteria"[cite: 2]
+		out["protocol"] = "hysteria"
 		out["settings"] = map[string]interface{}{
 			"version": 2,
-			"auth":    strings.TrimSpace(password),
+			"address": addr,
+			"port":    node.Port,
 		}
 
-		streamSettings["network"] = "quic"
+		// Спецификация Project X: network="hysteria" + hysteriaSettings[cite: 1, 2]
+		streamSettings["network"] = "hysteria"
 		streamSettings["security"] = "tls"
 		streamSettings["tlsSettings"] = map[string]interface{}{
-			"serverName":    strings.TrimSpace(node.SNI),
+			"serverName":    sni,
 			"allowInsecure": node.Insecure,
 		}
 
-		hysteriaMap := map[string]interface{}{
-			"version": 2,
-			"auth":    strings.TrimSpace(password),
+		streamSettings["hysteriaSettings"] = map[string]interface{}{
+			"version":        2,
+			"auth":           strings.TrimSpace(password),
+			"udpIdleTimeout": 60,
 		}
-		if node.ObfsType != "" && node.ObfsPassword != "" {
-			hysteriaMap["obfuscation"] = map[string]interface{}{
-				"type":     node.ObfsType,
-				"password": node.ObfsPassword,
-			}
-		}
-		if node.PortRange != "" {
-			hysteriaMap["udphop"] = node.PortRange
-		}
-		streamSettings["hysteriaSettings"] = hysteriaMap
 
 	case "trojan":
+		out["protocol"] = "trojan"
 		out["settings"] = map[string]interface{}{
 			"servers": []map[string]interface{}{
 				{
@@ -508,11 +607,12 @@ func (b *Builder) buildNodeOutbound(node *config.GenericNode) (map[string]interf
 		streamSettings["network"] = netType
 		streamSettings["security"] = "tls"
 		streamSettings["tlsSettings"] = map[string]interface{}{
-			"serverName":    strings.TrimSpace(node.SNI),
+			"serverName":    sni,
 			"allowInsecure": node.Insecure,
 		}
 
 	case "shadowsocks", "ss":
+		out["protocol"] = "shadowsocks"
 		out["settings"] = map[string]interface{}{
 			"servers": []map[string]interface{}{
 				{
@@ -525,7 +625,7 @@ func (b *Builder) buildNodeOutbound(node *config.GenericNode) (map[string]interf
 		}
 
 	default:
-		return nil, fmt.Errorf("unsupported protocol: %s", proto)
+		return nil, fmt.Errorf("неподдерживаемый протокол: %s", proto)
 	}
 
 	out["streamSettings"] = streamSettings
