@@ -4,31 +4,47 @@ import (
 	"context"
 	"fmt"
 	"log"
-	"path/filepath"
+	"os"
 	"sync"
+	"time"
 
-	"cheburnet/internal/engine/xray"
+	"cheburnet/internal/config"
 )
 
 var reloadMu sync.Mutex
 
-func (e *Engine) Reload(ctx context.Context) error {
+// SafeReload атомарно генерирует и проверяет валидность конфига перед перезапуском ядра
+func SafeReload(ctx context.Context, eng Engine, cfg *config.CheburConfig, targetPath string) error {
 	reloadMu.Lock()
 	defer reloadMu.Unlock()
 
-	cfg := e.state.Get()
-	configDir := "/tmp/run/cheburnet"
-	configPath := filepath.Join(configDir, "xray.json")
-
-	builder := xray.NewBuilder()
-	if err := builder.Build(cfg, configPath); err != nil {
-		return fmt.Errorf("failed to generate xray config: %w", err)
+	if eng == nil {
+		return fmt.Errorf("no active engine")
 	}
 
-	if err := e.process.Restart(ctx); err != nil {
-		return fmt.Errorf("failed to restart xray process: %w", err)
+	tmpPath := targetPath + ".tmp"
+	if err := eng.BuildConfig(cfg, tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to build %s candidate config: %w", eng.Name(), err)
 	}
 
-	log.Println("[engine-reload] Xray configuration reloaded and applied successfully")
+	if err := eng.ValidateConfig(ctx, tmpPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("%s candidate validation failed: %w", eng.Name(), err)
+	}
+
+	if err := os.Rename(tmpPath, targetPath); err != nil {
+		_ = os.Remove(tmpPath)
+		return fmt.Errorf("failed to replace %s config: %w", eng.Name(), err)
+	}
+
+	_ = eng.Stop()
+	time.Sleep(100 * time.Millisecond)
+
+	if err := eng.Start(ctx, targetPath); err != nil {
+		return fmt.Errorf("failed to start %s engine: %w", eng.Name(), err)
+	}
+
+	log.Printf("[engine-reload] %s engine reloaded successfully", eng.Name())
 	return nil
 }

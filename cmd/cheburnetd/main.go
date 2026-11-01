@@ -522,13 +522,8 @@ func (a *App) handleSubscriptionAutoUpdate(ctx context.Context, targetSub config
 	reloadCtx, cancelReload := context.WithTimeout(ctx, 60*time.Second)
 	defer cancelReload()
 
-	if err := eng.BuildConfig(candidate, RuntimeConfigPathXray); err != nil {
-		log.Printf("[subscription-loop] ERROR: Failed to compile xray config: %v", err)
-		return
-	}
-
-	if err := eng.Restart(reloadCtx); err != nil {
-		log.Printf("[subscription-loop] ERROR: Failed to restart xray: %v", err)
+	if err := engine.SafeReload(reloadCtx, eng, candidate, RuntimeConfigPathXray); err != nil {
+		log.Printf("[subscription-loop] ERROR: Engine reload failed for %s: %v", cleanName, err)
 		return
 	}
 
@@ -829,11 +824,9 @@ func (a *App) reloadActiveEngineLocked(ctx context.Context) error {
 		return fmt.Errorf("no active engine")
 	}
 
-	if err := eng.BuildConfig(&candidate, RuntimeConfigPathXray); err != nil {
-		return err
-	}
-	if err := eng.Restart(ctx); err != nil {
-		return err
+	if err := engine.SafeReload(ctx, eng, &candidate, RuntimeConfigPathXray); err != nil {
+		log.Printf("[ERROR] SafeReload candidate aborted: %s rejected candidate config: %v", eng.Name(), err)
+		return fmt.Errorf("candidate engine reload rejected: %w", err)
 	}
 
 	_, _ = a.state.Commit(&candidate, false)
@@ -852,7 +845,10 @@ func (a *App) restartActiveEngine(ctx context.Context) error {
 		return fmt.Errorf("no active engine")
 	}
 
-	return eng.Restart(ctx)
+	targetPath := RuntimeConfigPathXray
+	_ = eng.Stop()
+	time.Sleep(100 * time.Millisecond)
+	return eng.Start(ctx, targetPath)
 }
 
 func (a *App) startActiveEngine(ctx context.Context) error {
@@ -871,6 +867,9 @@ func (a *App) startActiveEngine(ctx context.Context) error {
 	targetPath := RuntimeConfigPathXray
 	if err := eng.BuildConfig(&cfg, targetPath); err != nil {
 		return fmt.Errorf("build xray config failed: %w", err)
+	}
+	if err := eng.ValidateConfig(ctx, targetPath); err != nil {
+		return fmt.Errorf("validate xray config failed: %w", err)
 	}
 
 	return eng.Start(ctx, targetPath)

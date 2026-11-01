@@ -6,9 +6,7 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"sync"
-	"syscall"
 	"time"
 
 	"cheburnet/internal/config"
@@ -19,6 +17,7 @@ type XrayEngine struct {
 	builder   *xray.Builder
 	cmd       *exec.Cmd
 	configDir string
+	logBuf    *RingLogBuffer
 	running   bool
 	mu        sync.RWMutex
 }
@@ -27,6 +26,7 @@ func NewXrayEngine() *XrayEngine {
 	return &XrayEngine{
 		builder:   xray.NewBuilder(),
 		configDir: "/tmp/run/cheburnet",
+		logBuf:    NewRingLogBuffer(200),
 	}
 }
 
@@ -38,6 +38,10 @@ func (e *XrayEngine) IsRunning() bool {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	return e.running
+}
+
+func (e *XrayEngine) EnsureAssets(ctx context.Context) error {
+	return nil
 }
 
 func (e *XrayEngine) BuildConfig(cfg *config.CheburConfig, outputPath string) error {
@@ -70,9 +74,10 @@ func (e *XrayEngine) Start(ctx context.Context, configPath string) error {
 		return fmt.Errorf("xray test failed: %w (out: %s)", err, string(out))
 	}
 
-	cmd := exec.CommandContext(ctx, "xray", "run", "-c", configPath)
-	cmd.SysProcAttr = &syscall.SysProcAttr{
-		Setpgid: true,
+	cmd := NewIsolatedCmd(ctx, "xray", "run", "-c", configPath)
+	if e.logBuf != nil {
+		cmd.Stdout = e.logBuf
+		cmd.Stderr = e.logBuf
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -103,38 +108,24 @@ func (e *XrayEngine) Stop() error {
 		return nil
 	}
 
-	pgid, err := syscall.Getpgid(e.cmd.Process.Pid)
-	if err == nil {
-		_ = syscall.Kill(-pgid, syscall.SIGTERM)
-	} else {
-		_ = e.cmd.Process.Signal(syscall.SIGTERM)
-	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 
-	done := make(chan error, 1)
-	go func() {
-		state, err := e.cmd.Process.Wait()
-		if err == nil && !state.Exited() {
-			_ = e.cmd.Process.Kill()
-		}
-		done <- err
-	}()
-
-	select {
-	case <-time.After(3 * time.Second):
-		if pgid, err := syscall.Getpgid(e.cmd.Process.Pid); err == nil {
-			_ = syscall.Kill(-pgid, syscall.SIGKILL)
-		}
-	case <-done:
-	}
-
+	err := TerminateCmd(ctx, e.cmd)
 	e.running = false
 	e.cmd = nil
-	return nil
+	return err
 }
 
-func (e *XrayEngine) Restart(ctx context.Context) error {
-	configPath := filepath.Join(e.configDir, "xray.json")
-	_ = e.Stop()
-	time.Sleep(200 * time.Millisecond)
-	return e.Start(ctx, configPath)
+// CollectMetrics удовлетворяет интерфейсу engine.Engine
+func (e *XrayEngine) CollectMetrics(ctx context.Context) (*UnifiedMetrics, error) {
+	return &UnifiedMetrics{}, nil
+}
+
+// LastLogs удовлетворяет интерфейсу learning.LogReader (возвращает строку)
+func (e *XrayEngine) LastLogs() string {
+	if e.logBuf == nil {
+		return ""
+	}
+	return e.logBuf.String()
 }
