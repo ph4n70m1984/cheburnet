@@ -4,6 +4,7 @@ set -e
 
 REPO_CHEBUR="ph4n70m1984/cheburnet"
 REPO_XRAY="${REPO_XRAY:-"XTLS/Xray-core"}"
+
 REPO_PODKOP="${REPO_PODKOP:-"FiyeroT/podkop-engine"}"
 REPO_SB_EXTENDED="${REPO_SB_EXTENDED:-"shtorm-7/sing-box-extended"}"
 REPO_SB_LX="${REPO_SB_LX:-"Leadaxe/sing-box-lx"}"
@@ -140,9 +141,15 @@ TARGET_PACKAGE_ARCH="${APK_SYSTEM_ARCH:-$DISTRIB_ARCH}"
 case "$HOST_ARCH" in
     aarch64)              ARCH_SUFFIX="arm64"; CHEBUR_ARCH="aarch64"; XRAY_ARCH="arm64-v8a" ;;
     armv7*)               ARCH_SUFFIX="armv7"; CHEBUR_ARCH="armhf";   XRAY_ARCH="arm32-v7a" ;;
+    armv6*)               ARCH_SUFFIX="armv6"; CHEBUR_ARCH="armhf";   XRAY_ARCH="arm32-v6" ;;
+    armv5*)               ARCH_SUFFIX="armv5"; CHEBUR_ARCH="armhf";   XRAY_ARCH="arm32-v5" ;;
     x86_64)               ARCH_SUFFIX="amd64"; CHEBUR_ARCH="amd64";   XRAY_ARCH="64" ;;
+    i386|i686)            ARCH_SUFFIX="386";   CHEBUR_ARCH="i386";    XRAY_ARCH="32" ;;
     mips)                 ARCH_SUFFIX="mips-softfloat"; CHEBUR_ARCH="mips"; XRAY_ARCH="mips32" ;;
     mipsel | mipsle)      ARCH_SUFFIX="mipsle-softfloat"; CHEBUR_ARCH="mipsle"; XRAY_ARCH="mips32le" ;;
+    mips64)               ARCH_SUFFIX="mips64"; CHEBUR_ARCH="mips64"; XRAY_ARCH="mips64" ;;
+    mips64el | mips64le)  ARCH_SUFFIX="mips64le"; CHEBUR_ARCH="mips64le"; XRAY_ARCH="mips64le" ;;
+    riscv64)              ARCH_SUFFIX="riscv64"; CHEBUR_ARCH="riscv64"; XRAY_ARCH="riscv64" ;;
     *)                    fail "Архитектура $HOST_ARCH не поддерживается." ;;
 esac
 
@@ -199,7 +206,7 @@ fi
 
 echo "Выбор канала установки Chebur.NET:"
 echo "  1) Стабильный канал (Release)"
-echo "  2) Бета-канал (Beta / Pre-release)"
+echo "  2) Бета-канал (Beta / feat/xray-core)"
 if [ "$CURRENT_UCI_CHANNEL" = "beta" ]; then
     DEF_CHAN_CHOICE="2"
 else
@@ -212,7 +219,7 @@ CHOICE_CHAN="${READ_VALUE:-$DEF_CHAN_CHOICE}"
 case "$CHOICE_CHAN" in
     2)
         SELECTED_CHANNEL="beta"
-        printf "${Y}[*] Выбран канал: Бета-версии (Beta)${N}\n\n"
+        printf "${Y}[*] Выбран канал: Бета-версии (ветка feat/xray-core)${N}\n\n"
         ;;
     *)
         SELECTED_CHANNEL="release"
@@ -220,23 +227,24 @@ case "$CHOICE_CHAN" in
         ;;
 esac
 
-# 5. Функция установки последней версии Xray-core напрямую с GitHub (XTLS/Xray-core)
+# 5. Функция установки ПОСЛЕДНЕЙ версии Xray-core с GitHub
 install_github_xray() {
-    printf "${C}[*] Поиск последнего релиза Xray-core на GitHub (${REPO_XRAY})...${N}\n"
-    XRAY_JSON=$(api_get "https://api.github.com/repos/${REPO_XRAY}/releases/latest")
-    if [ -z "$XRAY_JSON" ] || echo "$XRAY_JSON" | grep -q '"message":'; then
-        XRAY_JSON=$(api_get "https://api.github.com/repos/${REPO_XRAY}/releases?per_page=1")
+    printf "${C}[*] Запрос информации о последнем релизе Xray-core (${REPO_XRAY})...${N}\n"
+    TARGET_ZIP_PATTERN="Xray-linux-${XRAY_ARCH}.zip"
+
+    # Запрашиваем latest release через GitHub API
+    XRAY_RELEASE_JSON=$(api_get "https://api.github.com/repos/${REPO_XRAY}/releases/latest")
+    if [ -z "$XRAY_RELEASE_JSON" ] || echo "$XRAY_RELEASE_JSON" | grep -q '"message":'; then
+        XRAY_RELEASE_JSON=$(api_get "https://api.github.com/repos/${REPO_XRAY}/releases?per_page=1")
     fi
-    [ -z "$XRAY_JSON" ] && fail "Не удалось получить информацию о релизах Xray-core."
+    [ -z "$XRAY_RELEASE_JSON" ] && fail "Не удалось получить метаданные релизов Xray-core с GitHub API."
 
-    TARGET_FILE_PATTERN="Xray-linux-${XRAY_ARCH}.zip"
-
-    PARSED_XRAY=$(echo "$XRAY_JSON" | awk -v pattern="$TARGET_FILE_PATTERN" '
+    PARSED_INFO=$(echo "$XRAY_RELEASE_JSON" | awk -v pattern="$TARGET_ZIP_PATTERN" '
         /"tag_name":/ {
             t = $0
             sub(/.*"tag_name":[[:space:]]*"/, "", t)
             sub(/".*/, "", t)
-            cur_tag = t
+            if (cur_tag == "") cur_tag = t
         }
         /"browser_download_url":/ {
             u = $0
@@ -244,29 +252,24 @@ install_github_xray() {
             sub(/".*/, "", u)
             if (index(u, pattern) > 0 && found_url == "") {
                 found_url = u
-                found_tag = cur_tag
             }
         }
         END {
-            if (found_url != "") print found_tag "|" found_url
+            if (found_url != "") print cur_tag "|" found_url
         }
     ')
 
-    if [ -z "$PARSED_XRAY" ]; then
-        FALLBACK_TAG="v26.10.31"
-        URL_VAL="https://github.com/${REPO_XRAY}/releases/download/${FALLBACK_TAG}/Xray-linux-${XRAY_ARCH}.zip"
-        TAG_VAL="$FALLBACK_TAG"
-    else
-        TAG_VAL=$(echo "$PARSED_XRAY" | cut -d '|' -f 1)
-        URL_VAL=$(echo "$PARSED_XRAY" | cut -d '|' -f 2)
-    fi
+    [ -z "$PARSED_INFO" ] && fail "Не удалось найти файл $TARGET_ZIP_PATTERN в последнем релизе Xray-core."
 
-    printf "  Целевой релиз Xray: ${Y}%s${N} (%s)\n" "$TAG_VAL" "$(basename "$URL_VAL")"
+    TAG_VAL=$(echo "$PARSED_INFO" | cut -d '|' -f 1)
+    URL_VAL=$(echo "$PARSED_INFO" | cut -d '|' -f 2)
+
+    printf "  Обнаружен свежий релиз: ${Y}%s${N} (%s)\n" "$TAG_VAL" "$(basename "$URL_VAL")"
 
     ZIP_FILE="$WORK_DIR/$(basename "$URL_VAL")"
-    printf "${C}[*] Скачивание Xray-core...${N}\n"
-    $DOWNLOAD "$ZIP_FILE" "$URL_VAL" || fail "Не удалось скачать Xray-core по ссылке $URL_VAL"
-    [ -s "$ZIP_FILE" ] || fail "Скачанный архив Xray-core пуст."
+    printf "${C}[*] Скачивание архива ядра...${N}\n"
+    $DOWNLOAD "$ZIP_FILE" "$URL_VAL" || fail "Сбой загрузки $URL_VAL"
+    [ -s "$ZIP_FILE" ] || fail "Скачанный архив пуст."
 
     # Проверка наличия unzip для распаковки
     if ! command -v unzip >/dev/null 2>&1; then
@@ -288,22 +291,22 @@ install_github_xray() {
     fi
 
     FOUND_BIN="$EXTRACT_DIR/xray"
-    [ -f "$FOUND_BIN" ] || fail "Исполняемый файл xray не найден внутри архива."
+    [ -f "$FOUND_BIN" ] || fail "Бинарный файл xray отсутствует внутри архива."
 
     stop_cheburnet_service
 
-    printf "${C}[*] Установка исполняемого файла Xray-core в /usr/bin/xray...${N}\n"
+    printf "${C}[*] Размещение исполняемого файла в /usr/bin/xray...${N}\n"
     rm -f "$DEST_FILE" 2>/dev/null || true
     cp -f "$FOUND_BIN" "$DEST_FILE"
     chmod 755 "$DEST_FILE"
 
-    # Копирование geosite/geoip если они поставляются в архиве
+    # Размещение сопутствующих geodata баз если они присутствуют в архиве
     mkdir -p /usr/share/xray
     [ -f "$EXTRACT_DIR/geosite.dat" ] && cp -f "$EXTRACT_DIR/geosite.dat" /usr/share/xray/
     [ -f "$EXTRACT_DIR/geoip.dat" ] && cp -f "$EXTRACT_DIR/geoip.dat" /usr/share/xray/
 
     NEW_VER=$("$DEST_FILE" version 2>/dev/null | head -n 1 | awk '{print $2}') || true
-    [ -z "$NEW_VER" ] && fail "Бинарник $DEST_FILE не запускается на текущем роутере."
+    [ -z "$NEW_VER" ] && fail "Установленный файл $DEST_FILE не запускается (ошибка архитектуры или libc)."
 
     mkdir -p /etc/cheburnet
     echo "${NEW_VER:-$TAG_VAL}" > /etc/cheburnet/xray-version
@@ -315,9 +318,9 @@ install_github_xray() {
 DEF_CORE_CHOICE="1"
 
 echo "Операции с ядром маршрутизации:"
-echo "  1) Установить / Обновить официальный Xray-core с GitHub (${REPO_XRAY}) [Рекомендуется]"
-echo "  2) Установить Xray-core из стандартных репозиториев OpenWrt ($PKG_MANAGER)"
-echo "  3) Установить ядро sing-box (podkop-engine / extended)"
+echo "  1) Установить / Обновить последний релиз Xray-core с GitHub [Рекомендуется]"
+echo "  2) Установить Xray-core из репозиториев OpenWrt ($PKG_MANAGER)"
+echo "  3) Установить sing-box (podkop-engine / extended)"
 echo "  0) Пропустить обновление ядра"
 printf "${C}[>] Ваш выбор [0-3] (по умолчанию %s): ${N}" "$DEF_CORE_CHOICE"
 read_input 30
@@ -339,10 +342,10 @@ case "$CHOICE_CORE" in
         NEW_VER=$("$DEST_FILE" version 2>/dev/null | head -n 1 | awk '{print $2}') || true
         mkdir -p /etc/cheburnet
         echo "${NEW_VER:-установлен}" > /etc/cheburnet/xray-version
-        printf "${G}[✓] Репозиторный xray-core успешно установлен: %s${N}\n\n" "${NEW_VER:-готово}"
+        printf "${G}[✓] Репозиторный xray-core установлен: %s${N}\n\n" "${NEW_VER:-готово}"
         ;;
     3)
-        printf "${C}[*] Установка пакета sing-box...${N}\n"
+        printf "${C}[*] Установка sing-box...${N}\n"
         stop_cheburnet_service
         if [ "$PKG_MANAGER" = "apk" ]; then
             apk add --upgrade sing-box || true
@@ -368,14 +371,14 @@ else
     opkg install nftables kmod-nft-tproxy ip-full ca-bundle unzip
 fi
 
-# 8. Поиск и установка Chebur.NET
-printf "\n${C}[*] Получение списка релизов Chebur.NET с GitHub...${N}\n"
+# 8. Поиск и установка пакета Chebur.NET (ветка feat/xray-core)
+printf "\n${C}[*] Получение списка релизов Chebur.NET (ветка feat/xray-core)...${N}\n"
 TARGET_ARCH="${TARGET_PACKAGE_ARCH:-$CHEBUR_ARCH}"
-RELEASES_LIST_JSON=$(api_get "https://api.github.com/repos/${REPO_CHEBUR}/releases?per_page=25")
+RELEASES_LIST_JSON=$(api_get "https://api.github.com/repos/${REPO_CHEBUR}/releases?per_page=30")
 
 PARSED_DATA=""
 if [ -n "$RELEASES_LIST_JSON" ] && ! echo "$RELEASES_LIST_JSON" | grep -q '"message":'; then
-    PARSED_DATA=$(echo "$RELEASES_LIST_JSON" | awk -v chan="$SELECTED_CHANNEL" -v arch="$TARGET_ARCH" -v h_arch="$HOST_ARCH" -v ext="$PKG_EXT" '
+    PARSED_DATA=$(echo "$RELEASES_LIST_JSON" | awk -v arch="$TARGET_ARCH" -v h_arch="$HOST_ARCH" -v ext="$PKG_EXT" '
         /"tag_name":/ {
             t = $0
             sub(/.*"tag_name":[[:space:]]*"/, "", t)
@@ -393,11 +396,13 @@ if [ -n "$RELEASES_LIST_JSON" ] && ! echo "$RELEASES_LIST_JSON" | grep -q '"mess
             sub(/".*/, "", u)
 
             if (cur_tag != "" && !is_draft && u ~ "\\." ext "$") {
-                if (chan == "release" && is_pre) next
-
                 u_low = tolower(u)
-                score = 0
+                tag_low = tolower(cur_tag)
 
+                # Фильтруем пакеты для ветки feat/xray-core
+                if (index(tag_low, "xray") == 0 && index(u_low, "xray") == 0) next
+
+                score = 0
                 if (arch != "" && index(u_low, tolower(arch)) > 0) score = 100
                 else if (u_low ~ "_all\\." || u_low ~ "-all\\.") score = 90
                 else if (h_arch == "aarch64") {
@@ -428,32 +433,18 @@ if [ -n "$RELEASES_LIST_JSON" ] && ! echo "$RELEASES_LIST_JSON" | grep -q '"mess
         }
         END {
             if (n > 0) {
-                for (i = 1; i <= n; i++) {
-                    for (j = i + 1; j <= n; j++) {
-                        split(tags[i], a, "[-.]")
-                        split(tags[j], b, "[-.]")
-                        swap = 0
-                        for (k = 1; k <= 4; k++) {
-                            va = a[k] + 0; vb = b[k] + 0
-                            if (vb > va) { swap = 1; break }
-                            if (va > vb) { break }
-                        }
-                        if (swap) { t = tags[i]; tags[i] = tags[j]; tags[j] = t }
-                    }
-                }
                 print tags[1] "|" url[tags[1]]
             }
         }
     ')
 fi
 
-# Fallback с правильным именем архитектурного пакета
 if [ -z "$PARSED_DATA" ]; then
-    printf "${Y}[!] Превышен лимит запросов GitHub API. Используется fallback на актуальный релиз...${N}\n"
-    CHEBUR_CLEAN_VER="0.1.0"
+    printf "${Y}[!] Fallback: поиск базового пакета feat/xray-core...${N}\n"
+    CHEBUR_CLEAN_VER="0.1.0-xray"
     if [ "$PKG_MANAGER" = "apk" ]; then
-        CHEBUR_PKG_NAME="luci-app-cheburnet-0.1.0-r1.${TARGET_ARCH}.apk"
-        [ "$TARGET_ARCH" = "aarch64" ] && CHEBUR_PKG_NAME="luci-app-cheburnet-0.1.0-r1.aarch64_cortex-a53.apk"
+        CHEBUR_PKG_NAME="luci-app-cheburnet-0.1.0_xray-r1.${TARGET_ARCH}.apk"
+        [ "$TARGET_ARCH" = "aarch64" ] && CHEBUR_PKG_NAME="luci-app-cheburnet-0.1.0_xray-r1.aarch64_cortex-a53.apk"
     else
         CHEBUR_PKG_NAME="luci-app-cheburnet_${CHEBUR_CLEAN_VER}_${TARGET_ARCH}.ipk"
         [ "$TARGET_ARCH" = "aarch64" ] && CHEBUR_PKG_NAME="luci-app-cheburnet_${CHEBUR_CLEAN_VER}_aarch64_cortex-a53.ipk"
@@ -465,7 +456,7 @@ else
 fi
 
 CHEBUR_LATEST_TAG="v${CHEBUR_CLEAN_VER}"
-printf "  Целевой релиз Chebur.NET (%s): ${Y}%s${N}\n" "$SELECTED_CHANNEL" "$CHEBUR_LATEST_TAG"
+printf "  Целевой релиз Chebur.NET: ${Y}%s${N}\n" "$CHEBUR_LATEST_TAG"
 
 NEED_UPDATE_CHEBUR="1"
 if [ -n "$CURRENT_CHEBUR_VER" ] && [ "$CURRENT_CHEBUR_VER" = "$CHEBUR_CLEAN_VER" ]; then
@@ -505,8 +496,9 @@ if [ "$NEED_UPDATE_CHEBUR" = "1" ]; then
     fi
 fi
 
-# 9. Фиксация выбранного канала в UCI
+# 9. Фиксация настроек ядра в UCI
 if command -v uci >/dev/null 2>&1 && [ -f "/etc/config/cheburnet" ]; then
+    uci -q set cheburnet.main.engine="xray" || true
     uci -q set cheburnet.main.update_channel="$SELECTED_CHANNEL" || true
     uci -q commit cheburnet || true
 fi

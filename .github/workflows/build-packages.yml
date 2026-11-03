@@ -6,9 +6,11 @@ on:
       - 'v*'
     branches:
       - main
+      - feat/xray-core
   pull_request:
     branches:
       - main
+      - feat/xray-core
   workflow_dispatch:
 
 permissions:
@@ -60,14 +62,6 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Checkout sing-box-lx Core (v1.14.2-lx.2)
-        uses: actions/checkout@v4
-        with:
-          repository: 'Leadaxe/sing-box-lx'
-          ref: 'v1.14.2-lx.2'
-          path: 'src_singbox_lx'
-          submodules: 'recursive'
-
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
@@ -81,9 +75,14 @@ jobs:
         id: vars
         run: |
           BUILD_TAGS="-tags metrics,with_public_sub,adaptive_probe"
+          REF_NAME="${{ github.ref_name }}"
+          
           if [[ "${{ github.ref }}" == refs/tags/* ]]; then
             VERSION="${GITHUB_REF#refs/tags/v}"
             echo "[+] Tag release detected ($VERSION): enabling '$BUILD_TAGS'"
+          elif [[ "$REF_NAME" == "feat/xray-core" ]]; then
+            VERSION="0.1.0-xray-$(git rev-parse --short HEAD)"
+            echo "[+] Xray branch build detected ($VERSION): enabling '$BUILD_TAGS'"
           else
             VERSION="0.0.1-$(git rev-parse --short HEAD)"
             echo "[+] Non-tag build ($VERSION): enabling '$BUILD_TAGS'"
@@ -101,38 +100,19 @@ jobs:
           GOMIPS: ${{ matrix.gomips }}
         run: |
           go build ${{ steps.vars.outputs.go_tags }} \
-                   -ldflags="-s -w -X main.CheburVersion=${{ steps.vars.outputs.version }}" \
+                   -ldflags="-s -w -buildid= -extldflags '-static' -X main.CheburVersion=${{ steps.vars.outputs.version }}" \
                    -trimpath \
                    -o bin/cheburnetd ./cmd/cheburnetd
-
-      - name: Compile sing-box-lx Core
-        env:
-          CGO_ENABLED: 0
-          GOOS: linux
-          GOARCH: ${{ matrix.goarch }}
-          GOARM: ${{ matrix.goarm }}
-          GOMIPS: ${{ matrix.gomips }}
-        run: |
-          mkdir -p bin dist
-          cd src_singbox_lx
-          CORE_VER="1.14.2-lx.2"
-          go build -v -trimpath \
-            -tags "with_tproxy,with_vless,with_clash_api,with_utls,with_quic,with_xhttp" \
-            -ldflags "-s -w -buildid= -X github.com/sagernet/sing-box/constant.Version=${CORE_VER}" \
-            -o ../bin/sing-box ./cmd/sing-box
-          cd ..
 
       - name: Compress binaries with UPX
         if: ${{ matrix.use_upx }}
         run: |
           upx --best --lzma bin/cheburnetd
-          upx --best --lzma bin/sing-box
 
       - name: Copy raw binaries for distribution / direct download
         run: |
           mkdir -p dist
           cp bin/cheburnetd dist/cheburnetd_linux_${{ matrix.goarch }}
-          cp bin/sing-box dist/sing-box-lx_v1.14.2-lx.2_linux_${{ matrix.goarch }}
 
       - name: Pack .ipk Package
         run: |
@@ -154,40 +134,16 @@ jobs:
               chmod 644 "$PKG_DIR/data/etc/config/cheburnet"
           fi
 
-          # Копируем LuCI Web UI
           if [ -d openwrt/files/www/luci-static/resources/view/cheburnet ]; then
               cp -r openwrt/files/www/luci-static/resources/view/cheburnet/* "$PKG_DIR/data/www/luci-static/resources/view/cheburnet/"
-          elif [ -d luci-app-cheburnet/htdocs/luci-static/resources/view/cheburnet ]; then
-              cp -r luci-app-cheburnet/htdocs/luci-static/resources/view/cheburnet/* "$PKG_DIR/data/www/luci-static/resources/view/cheburnet/"
-          elif [ -d www/luci-static/resources/view/cheburnet ]; then
-              cp -r www/luci-static/resources/view/cheburnet/* "$PKG_DIR/data/www/luci-static/resources/view/cheburnet/"
           fi
 
           if [ -f openwrt/files/usr/share/luci/menu.d/luci-app-cheburnet.json ]; then
               cp openwrt/files/usr/share/luci/menu.d/luci-app-cheburnet.json "$PKG_DIR/data/usr/share/luci/menu.d/"
-          elif [ -f luci-app-cheburnet/root/usr/share/luci/menu.d/luci-app-cheburnet.json ]; then
-              cp luci-app-cheburnet/root/usr/share/luci/menu.d/luci-app-cheburnet.json "$PKG_DIR/data/usr/share/luci/menu.d/"
           fi
 
-          # ACL манифест для rpcd
           if [ -f openwrt/files/usr/share/rpcd/acl.d/luci-app-cheburnet.json ]; then
               cp openwrt/files/usr/share/rpcd/acl.d/luci-app-cheburnet.json "$PKG_DIR/data/usr/share/rpcd/acl.d/"
-          elif [ -f luci-app-cheburnet/root/usr/share/rpcd/acl.d/luci-app-cheburnet.json ]; then
-              cp luci-app-cheburnet/root/usr/share/rpcd/acl.d/luci-app-cheburnet.json "$PKG_DIR/data/usr/share/rpcd/acl.d/"
-          else
-              cat <<'EOF' > "$PKG_DIR/data/usr/share/rpcd/acl.d/luci-app-cheburnet.json"
-          {
-              "luci-app-cheburnet": {
-                  "description": "Grant UCI access for Chebur.NET LuCI app",
-                  "read": {
-                      "uci": [ "cheburnet" ]
-                  },
-                  "write": {
-                      "uci": [ "cheburnet" ]
-                  }
-              }
-          }
-          EOF
           fi
 
           cat <<EOF > "$PKG_DIR/control/control"
@@ -197,7 +153,7 @@ jobs:
           Section: luci
           Architecture: ${{ matrix.opkg_arch }}
           Maintainer: Developer <dev@example.com>
-          Description: Transparent proxy and routing daemon on top of sing-box/xray
+          Description: Transparent proxy and routing daemon on top of Xray Core
           EOF
 
           echo "/etc/config/cheburnet" > "$PKG_DIR/control/conffiles"
@@ -240,44 +196,20 @@ jobs:
 
           if [ -d openwrt/files/www/luci-static/resources/view/cheburnet ]; then
               cp -r openwrt/files/www/luci-static/resources/view/cheburnet/* "$APK_DATA_DIR/www/luci-static/resources/view/cheburnet/"
-          elif [ -d luci-app-cheburnet/htdocs/luci-static/resources/view/cheburnet ]; then
-              cp -r luci-app-cheburnet/htdocs/luci-static/resources/view/cheburnet/* "$APK_DATA_DIR/www/luci-static/resources/view/cheburnet/"
-          elif [ -d www/luci-static/resources/view/cheburnet ]; then
-              cp -r www/luci-static/resources/view/cheburnet/* "$APK_DATA_DIR/www/luci-static/resources/view/cheburnet/"
           fi
 
           if [ -f openwrt/files/usr/share/luci/menu.d/luci-app-cheburnet.json ]; then
               cp openwrt/files/usr/share/luci/menu.d/luci-app-cheburnet.json "$APK_DATA_DIR/usr/share/luci/menu.d/"
-          elif [ -f luci-app-cheburnet/root/usr/share/luci/menu.d/luci-app-cheburnet.json ]; then
-              cp luci-app-cheburnet/root/usr/share/luci/menu.d/luci-app-cheburnet.json "$APK_DATA_DIR/usr/share/luci/menu.d/"
           fi
 
           if [ -f openwrt/files/usr/share/rpcd/acl.d/luci-app-cheburnet.json ]; then
               cp openwrt/files/usr/share/rpcd/acl.d/luci-app-cheburnet.json "$APK_DATA_DIR/usr/share/rpcd/acl.d/"
-          elif [ -f luci-app-cheburnet/root/usr/share/rpcd/acl.d/luci-app-cheburnet.json ]; then
-              cp luci-app-cheburnet/root/usr/share/rpcd/acl.d/luci-app-cheburnet.json "$APK_DATA_DIR/usr/share/rpcd/acl.d/"
-          else
-              cat <<'EOF' > "$APK_DATA_DIR/usr/share/rpcd/acl.d/luci-app-cheburnet.json"
-          {
-              "luci-app-cheburnet": {
-                  "description": "Grant UCI access for Chebur.NET LuCI app",
-                  "read": {
-                      "uci": [ "cheburnet" ]
-                  },
-                  "write": {
-                      "uci": [ "cheburnet" ]
-                  }
-              }
-          }
-          EOF
           fi
 
           RAW_VER="${{ steps.vars.outputs.version }}"
           CLEAN_VER=$(echo "$RAW_VER" | sed -E 's/^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)/\1.\2.\3_p\4/')
           CLEAN_VER=$(echo "$CLEAN_VER" | sed -E 's/-.*//' | tr -cd '0-9.a-zA-Z_')
           CLEAN_VER="${CLEAN_VER}-r1"
-
-          echo "[+] Сформирована валидная APK-версия: $CLEAN_VER"
 
           cat <<'EOF' > "$APK_SCRIPTS_DIR/pre-install"
           #!/bin/sh
@@ -325,7 +257,7 @@ jobs:
           apk --root "$APK_ROOT_DIR" mkpkg \
               --info "name:luci-app-cheburnet" \
               --info "version:${CLEAN_VER}" \
-              --info "description:Transparent proxy and routing daemon on top of sing-box/xray" \
+              --info "description:Transparent proxy and routing daemon on top of Xray" \
               --info "arch:${{ matrix.apk_arch }}" \
               --info "url:https://github.com/${{ github.repository }}" \
               --info "maintainer:Developer <dev@example.com>" \
@@ -345,40 +277,3 @@ jobs:
         with:
           name: packages-${{ matrix.arch }}
           path: dist/*
-
-  release:
-    name: Publish GitHub Release
-    needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    steps:
-      - name: Download All Artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: release-assets
-          merge-multiple: true
-
-      - name: Regenerate Unified Checksums
-        run: |
-          cd release-assets
-          rm -f sha256sums.txt
-          sha256sum * > sha256sums.txt
-
-      - name: Check if Tag is Beta/Prerelease
-        id: prerelease_check
-        run: |
-          TAG_NAME="${GITHUB_REF#refs/tags/}"
-          if echo "$TAG_NAME" | grep -Eiq 'beta|rc|dev|alpha'; then
-            echo "is_prerelease=true" >> "$GITHUB_OUTPUT"
-            echo "[+] Tag $TAG_NAME identified as Pre-Release"
-          else
-            echo "is_prerelease=false" >> "$GITHUB_OUTPUT"
-            echo "[+] Tag $TAG_NAME identified as Stable Release"
-          fi
-
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        with:
-          files: release-assets/*
-          prerelease: ${{ steps.prerelease_check.outputs.is_prerelease == 'true' }}
-          generate_release_notes: true
