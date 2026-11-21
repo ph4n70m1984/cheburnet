@@ -185,6 +185,7 @@ stop_cheburnet_service() {
     if [ "$SERVICE_STOPPED" = "0" ] && [ -f "/etc/init.d/$SERVICE_NAME" ]; then
         printf "${C}[*] Остановка службы %s...${N}\n" "$SERVICE_NAME"
         /etc/init.d/"$SERVICE_NAME" stop >/dev/null 2>&1 || true
+        killall -9 xray 2>/dev/null || true
         SERVICE_STOPPED="1"
         sleep 1
     fi
@@ -198,7 +199,7 @@ fi
 
 echo "Выбор канала установки Chebur.NET:"
 echo "  1) Стабильный канал (Release)"
-echo "  2) Бета-канал (Beta / feat/xray-core)"
+echo "  2) Бета-канал (Beta / Pre-release)"
 if [ "$CURRENT_UCI_CHANNEL" = "beta" ]; then
     DEF_CHAN_CHOICE="2"
 else
@@ -211,7 +212,7 @@ CHOICE_CHAN="${READ_VALUE:-$DEF_CHAN_CHOICE}"
 case "$CHOICE_CHAN" in
     2)
         SELECTED_CHANNEL="beta"
-        printf "${Y}[*] Выбран канал: Бета-версии (ветка feat/xray-core)${N}\n\n"
+        printf "${Y}[*] Выбран канал: Бета-версии (Beta)${N}\n\n"
         ;;
     *)
         SELECTED_CHANNEL="release"
@@ -337,13 +338,13 @@ else
     opkg install nftables kmod-nft-tproxy ip-full ca-bundle unzip
 fi
 
-printf "\n${C}[*] Получение списка релизов Chebur.NET (ветка feat/xray-core)...${N}\n"
+printf "\n${C}[*] Получение списка релизов Chebur.NET...${N}\n"
 TARGET_ARCH="${TARGET_PACKAGE_ARCH:-$CHEBUR_ARCH}"
 RELEASES_LIST_JSON=$(api_get "https://api.github.com/repos/${REPO_CHEBUR}/releases?per_page=30")
 
 PARSED_DATA=""
 if [ -n "$RELEASES_LIST_JSON" ] && ! echo "$RELEASES_LIST_JSON" | grep -q '"message":'; then
-    PARSED_DATA=$(echo "$RELEASES_LIST_JSON" | awk -v arch="$TARGET_ARCH" -v h_arch="$HOST_ARCH" -v ext="$PKG_EXT" '
+    PARSED_DATA=$(echo "$RELEASES_LIST_JSON" | awk -v arch="$TARGET_ARCH" -v h_arch="$HOST_ARCH" -v ext="$PKG_EXT" -v chan="$SELECTED_CHANNEL" '
         /"tag_name":/ {
             t = $0
             sub(/.*"tag_name":[[:space:]]*"/, "", t)
@@ -364,7 +365,7 @@ if [ -n "$RELEASES_LIST_JSON" ] && ! echo "$RELEASES_LIST_JSON" | grep -q '"mess
                 u_low = tolower(u)
                 tag_low = tolower(cur_tag)
 
-                if (index(tag_low, "xray") == 0 && index(u_low, "xray") == 0) next
+                if (chan == "release" && (is_pre == 1 || index(tag_low, "beta") > 0 || index(tag_low, "rc") > 0 || index(tag_low, "dev") > 0)) next
 
                 score = 0
                 if (arch != "" && index(u_low, tolower(arch)) > 0) score = 100
@@ -404,7 +405,7 @@ if [ -n "$RELEASES_LIST_JSON" ] && ! echo "$RELEASES_LIST_JSON" | grep -q '"mess
 fi
 
 if [ -z "$PARSED_DATA" ]; then
-    printf "${Y}[!] Fallback: поиск базового пакета feat/xray-core...${N}\n"
+    printf "${Y}[!] Fallback: поиск базового пакета Chebur.NET...${N}\n"
     CHEBUR_CLEAN_VER="0.1.0-xray"
     if [ "$PKG_MANAGER" = "apk" ]; then
         CHEBUR_PKG_NAME="luci-app-cheburnet-0.1.0_xray-r1.${TARGET_ARCH}.apk"

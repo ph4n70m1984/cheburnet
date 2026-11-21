@@ -35,7 +35,7 @@ return view.extend({
         var hasAdaptiveProbe = !!(daemonStatus.features && daemonStatus.features.adaptive_probe);
 
         var m = new form.Map('cheburnet', _('Chebur.NET'),
-            _('Управление прозрачным проксированием трафика на базе Sing-box'));
+            _('Управление прозрачным проксированием трафика на базе Xray-core'));
 
         var styleId = 'cheburnet-theme-vars';
         if (!document.getElementById(styleId)) {
@@ -333,7 +333,7 @@ return view.extend({
             if (e) e.preventDefault();
             var statusDiv = document.getElementById('ws-update-status');
             if (statusDiv) {
-                statusDiv.innerHTML = '<span style="color:var(--cb-warn-text);">' + _('Выполняется проверка GitHub и пакетов...') + '</span>';
+                statusDiv.innerHTML = '<span style="color:var(--cb-warn-text);">' + _('Выполняется проверка релизов на GitHub...') + '</span>';
             }
 
             var host = window.location.hostname;
@@ -460,7 +460,7 @@ return view.extend({
             var input = document.getElementById('cb-clash-secret-input');
             if (input && input.value) {
                 navigator.clipboard.writeText(input.value.trim()).then(function() {
-                    ui.addNotification(null, E('p', {}, _('Секрет Clash API скопирован в буфер обмена!')), 'info');
+                    ui.addNotification(null, E('p', {}, _('Секрет API контроллера скопирован в буфер обмена!')), 'info');
                 });
             } else {
                 ui.addNotification(null, E('p', {}, _('Секрет пуст')), 'warning');
@@ -581,19 +581,14 @@ return view.extend({
         o.depends('source_mode', 'manual');
         o.placeholder = 'vless://... или hysteria2://...';
 
-        o = s.taboption('general', form.ListValue, 'urltest_interval', _('Интервал проверки URLTest'));
+        o = s.taboption('general', form.ListValue, 'urltest_interval', _('Интервал проверки Observatory'));
         o.depends('config_type', 'urltest');
         o.value('1m', _('Каждую минуту'));
         o.value('3m', _('Каждые 3 минуты'));
         o.value('5m', _('Каждые 5 минут'));
         o.default = '3m';
 
-        o = s.taboption('general', form.Value, 'urltest_tolerance', _('URLTest допустимое отклонение'));
-        o.depends('config_type', 'urltest');
-        o.datatype = 'uinteger';
-        o.default = '50';
-
-        o = s.taboption('general', form.Value, 'urltest_url', _('URLTest ссылка для проверки'));
+        o = s.taboption('general', form.Value, 'urltest_url', _('Ссылка для проверки задержки'));
         o.depends('config_type', 'urltest');
         o.value('http://cp.cloudflare.com/generate_204', 'Cloudflare 204');
         o.value('https://www.gstatic.com/generate_204', 'Google 204');
@@ -605,8 +600,8 @@ return view.extend({
         o = s.taboption('general', form.Value, 'custom_hwid', _('Глобальный кастомный HWID (опционально)'));
         o.depends('auto_hwid', '0');
 
-        o = s.taboption('general', form.Value, 'clash_api_secret', _('Секрет для Clash API (sing-box)'));
-        o.description = _('Опциональный Bearer-токен для защиты контроллера 127.0.0.1:9090. Оставьте пустым для доступа без пароля.');
+        o = s.taboption('general', form.Value, 'clash_api_secret', _('Секрет API контроллера узлов'));
+        o.description = _('Опциональный Bearer-токен для защиты контроллера :9090. Оставьте пустым для доступа без пароля.');
         o.password = true;
         o.placeholder = 'Оставьте пустым или сгенерируйте токен';
         var origClashSecretRender = o.render;
@@ -694,11 +689,7 @@ return view.extend({
         o.value('168h', _('1 неделя'));
         o.default = '72h';
 
-        o = s.taboption('routing_rules', form.DynamicList, 'custom_srs_rulesets', _('Пользовательские SRS списки (Sing-box)'));
-        o.description = _('Формат ввода: <code>Имя|URL|[direct|proxy]</code> (например: <code>antizapret|https://example.com/rule.srs|direct</code>).');
-        o.placeholder = 'my_list|https://example.com/rule.srs|direct';
-
-        o = s.taboption('routing_rules', form.DynamicList, 'rulesets', _('Списки сервисов по умолчанию'));
+        o = s.taboption('routing_rules', form.DynamicList, 'rulesets', _('Списки сервисов (geosite.dat)'));
         constants.categories.forEach(function(cat) {
             o.value(cat.tag, cat.tag + ' — ' + cat.title);
         });
@@ -905,7 +896,6 @@ return view.extend({
         o.value('Happ/4.1.3 (iPhone; iOS 17.5.1; Scale/3.00)', 'Happ 4.1.3 (iOS)');
         o.value('v2rayNG/1.8.12', 'v2rayNG (Android)');
         o.value('ClashforWindows/0.20.39', 'Clash / Mihomo');
-        o.value('sing-box', 'Sing-Box');
         o.value('Shadowrocket/2.2.35', 'Shadowrocket');
         o.value('curl/8.19.0', 'curl / Generic');
         o.default = 'Happ/4.2.0 (iPhone; iOS 18.0; Scale/3.00)';
@@ -1002,7 +992,6 @@ return view.extend({
         o.value('PROXY', _('PROXY / AUTO'));
         o.value('direct-out', _('Direct'));
 
-        // ДИНАМИЧЕСКИ ДОБАВЛЯЕМ ВСЕ СОЗДАННЫЕ NODE_GROUP ИЗ UCI
         if (Array.isArray(uciGroups)) {
             uciGroups.forEach(function(g) {
                 if (g.name) {

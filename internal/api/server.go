@@ -247,7 +247,7 @@ func (s *Server) setupRoutes() {
 
 	api.Post("/engine/switch", auth, func(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"error": "engine switching is disabled: sing-box is the dedicated core",
+			"error": "engine switching is disabled: xray is the dedicated core",
 		})
 	})
 

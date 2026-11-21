@@ -15,14 +15,10 @@ func setupMetrics(app *fiber.App) {
 	sysCollector := NewSystemCollector()
 	_ = prometheus.DefaultRegisterer.Register(sysCollector)
 
-	// 2. Регистрируем сборщик метрик ядра sing-box (CPU, RSS, трафик, соединения)
-	singboxCollector := NewSingboxCollector()
-	_ = prometheus.DefaultRegisterer.Register(singboxCollector)
-
-	// 3. Инициализируем метрики HTTP для Fiber
+	// 2. Инициализируем метрики HTTP для Fiber
 	prometheusExporter := fiberprometheus.New("cheburnetd")
 	app.Use(prometheusExporter.Middleware)
 
-	// 4. Отдаем объединенный реестр (Go runtime + Fiber + System + Singbox) через promhttp
+	// 3. Отдаем объединенный реестр (Go runtime + Fiber + System) через promhttp
 	app.Get("/metrics", adaptor.HTTPHandler(promhttp.Handler()))
 }

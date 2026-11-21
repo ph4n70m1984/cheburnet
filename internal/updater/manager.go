@@ -1,6 +1,7 @@
 package updater
 
 import (
+	"archive/zip"
 	"bufio"
 	"context"
 	"crypto/sha256"
@@ -24,8 +25,11 @@ import (
 )
 
 const (
-	SingBoxBinPath   = "/usr/bin/sing-box"
-	maxDownloadBytes = 50 * 1024 * 1024 // 50 МБ лимит для защиты RAM /tmp
+	XrayBinPath      = "/usr/bin/xray"
+	XrayAssetDir     = "/usr/share/xray"
+	XrayVersionFile  = "/etc/cheburnet/xray-version"
+	XrayGitHubRepo   = "XTLS/Xray-core"
+	maxDownloadBytes = 60 * 1024 * 1024 // 60 МБ лимит для защиты RAM /tmp
 )
 
 var sha256Regex = regexp.MustCompile(`^[a-fA-F0-9]{64}$`)
@@ -39,7 +43,7 @@ type ComponentStatus struct {
 
 type UpdateReport struct {
 	CheburNet     ComponentStatus `json:"cheburnet"`
-	SingBox       ComponentStatus `json:"sing_box"`
+	Xray          ComponentStatus `json:"xray"`
 	AutoUpdate    bool            `json:"auto_update"`
 	UpdateChannel string          `json:"update_channel"`
 	PkgManager    string          `json:"pkg_manager"`
@@ -217,6 +221,31 @@ func detectTargetArch(pkgMgr string) string {
 	}
 }
 
+func xrayReleaseArchSuffix() string {
+	switch runtime.GOARCH {
+	case "arm64":
+		return "arm64-v8a"
+	case "arm":
+		return "arm32-v7a"
+	case "amd64":
+		return "64"
+	case "386":
+		return "32"
+	case "mips":
+		return "mips32"
+	case "mipsle":
+		return "mips32le"
+	case "mips64":
+		return "mips64"
+	case "mips64le":
+		return "mips64le"
+	case "riscv64":
+		return "riscv64"
+	default:
+		return "arm64-v8a"
+	}
+}
+
 type semVerParts struct {
 	major      int
 	minor      int
@@ -297,7 +326,7 @@ func (m *Manager) CheckUpdates(ctx context.Context, autoUpdate bool) (*UpdateRep
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	sbStatus := m.checkSingBoxPkgStatus(ctx)
+	xrayStatus := m.checkXrayStatus(ctx)
 
 	chStatus := ComponentStatus{
 		Current:   strings.TrimPrefix(m.currentVer, "v"),
@@ -313,7 +342,7 @@ func (m *Manager) CheckUpdates(ctx context.Context, autoUpdate bool) (*UpdateRep
 
 	report := &UpdateReport{
 		CheburNet:     chStatus,
-		SingBox:       sbStatus,
+		Xray:          xrayStatus,
 		AutoUpdate:    autoUpdate,
 		UpdateChannel: m.updateChannel,
 		PkgManager:    m.pkgManager,
@@ -322,12 +351,12 @@ func (m *Manager) CheckUpdates(ctx context.Context, autoUpdate bool) (*UpdateRep
 	return report, nil
 }
 
-func (m *Manager) checkSingBoxPkgStatus(ctx context.Context) ComponentStatus {
+func (m *Manager) checkXrayStatus(ctx context.Context) ComponentStatus {
 	st := ComponentStatus{}
 
-	binPath := SingBoxBinPath
+	binPath := XrayBinPath
 	if _, err := os.Stat(binPath); os.IsNotExist(err) {
-		if lp, err := exec.LookPath("sing-box"); err == nil {
+		if lp, err := exec.LookPath("xray"); err == nil {
 			binPath = lp
 		} else {
 			st.Installed = false
@@ -338,94 +367,180 @@ func (m *Manager) checkSingBoxPkgStatus(ctx context.Context) ComponentStatus {
 
 	st.Installed = true
 
-	out, err := exec.CommandContext(ctx, binPath, "version").CombinedOutput()
-	if err == nil && len(out) > 0 {
-		re := regexp.MustCompile(`version\s+([^\s\n]+)`)
-		matches := re.FindStringSubmatch(string(out))
-		if len(matches) >= 2 {
-			st.Current = strings.TrimPrefix(matches[1], "v")
+	if verBytes, err := os.ReadFile(XrayVersionFile); err == nil {
+		v := strings.TrimPrefix(strings.TrimSpace(string(verBytes)), "v")
+		if v != "" {
+			st.Current = v
+		}
+	}
+
+	if st.Current == "" {
+		out, err := exec.CommandContext(ctx, binPath, "version").CombinedOutput()
+		if err == nil && len(out) > 0 {
+			re := regexp.MustCompile(`Xray\s+([^\s\n]+)`)
+			matches := re.FindStringSubmatch(string(out))
+			if len(matches) >= 2 {
+				st.Current = strings.TrimPrefix(matches[1], "v")
+			} else {
+				st.Current = "installed"
+			}
 		} else {
-			st.Current = "installed"
-		}
-	} else {
-		st.Current = "unknown"
-	}
-
-	if m.pkgManager == "apk" {
-		cmd := exec.CommandContext(ctx, "apk", "version", "sing-box")
-		vOut, vErr := cmd.CombinedOutput()
-		if vErr == nil {
-			lines := strings.Split(strings.TrimSpace(string(vOut)), "\n")
-			for _, line := range lines {
-				if strings.HasPrefix(line, "sing-box") {
-					if strings.Contains(line, "<") {
-						st.HasUpdate = true
-					}
-					fields := strings.Fields(line)
-					if len(fields) >= 3 {
-						st.Latest = fields[2]
-					}
-					break
-				}
-			}
-		}
-	} else {
-		cmd := exec.CommandContext(ctx, "opkg", "list-upgradable")
-		uOut, uErr := cmd.CombinedOutput()
-		if uErr == nil && strings.Contains(string(uOut), "sing-box") {
-			lines := strings.Split(strings.TrimSpace(string(uOut)), "\n")
-			for _, line := range lines {
-				if strings.HasPrefix(line, "sing-box -") {
-					parts := strings.Split(line, " - ")
-					if len(parts) >= 3 {
-						st.Latest = parts[2]
-						st.HasUpdate = isNewerVersion(st.Latest, st.Current)
-					}
-					break
-				}
-			}
+			st.Current = "unknown"
 		}
 	}
 
-	if st.Latest == "" {
+	latestXray, _, err := m.fetchLatestXrayRelease(ctx)
+	if err == nil && latestXray != "" {
+		cleanLatest := strings.TrimPrefix(latestXray, "v")
+		st.Latest = cleanLatest
+		if st.Current != "installed" && st.Current != "unknown" {
+			st.HasUpdate = isNewerVersion(cleanLatest, st.Current)
+		}
+	} else {
 		st.Latest = st.Current
 	}
 
 	return st
 }
 
-func (m *Manager) UpgradeSingBoxCore(ctx context.Context) error {
-	const minRequiredOverlayBytes = 45 * 1024 * 1024
+func (m *Manager) fetchLatestXrayRelease(ctx context.Context) (string, string, error) {
+	url := fmt.Sprintf("https://api.github.com/repos/%s/releases/latest", XrayGitHubRepo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", "", err
+	}
+	req.Header.Set("User-Agent", "CheburNet-Updater")
+
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return "", "", fmt.Errorf("github xray api status %d", resp.StatusCode)
+	}
+
+	var rel githubReleaseItem
+	if err := json.NewDecoder(resp.Body).Decode(&rel); err != nil {
+		return "", "", err
+	}
+
+	targetZip := fmt.Sprintf("Xray-linux-%s.zip", xrayReleaseArchSuffix())
+	var downloadURL string
+	for _, a := range rel.Assets {
+		if a.Name == targetZip {
+			downloadURL = a.BrowserDownloadURL
+			break
+		}
+	}
+
+	return strings.TrimPrefix(rel.TagName, "v"), downloadURL, nil
+}
+
+func (m *Manager) UpgradeXrayCore(ctx context.Context) error {
+	const minTmpSpace = 25 * 1024 * 1024
+	const minOverlaySpace = 30 * 1024 * 1024
+
+	if err := ensureSpace("/tmp", minTmpSpace, "загрузки Xray-core в /tmp"); err != nil {
+		return err
+	}
+
 	destCheck := "/overlay"
 	if _, err := os.Stat(destCheck); err != nil {
 		destCheck = "/"
 	}
-	if err := ensureSpace(destCheck, minRequiredOverlayBytes, "установки sing-box в системный раздел"); err != nil {
-		return fmt.Errorf("отмена обновления sing-box: %w", err)
+	if err := ensureSpace(destCheck, minOverlaySpace, "установки Xray-core в системный раздел"); err != nil {
+		return fmt.Errorf("отмена обновления xray: %w", err)
 	}
 
-	log.Printf("[INFO] Обновление sing-box с помощью пакетного менеджера %s...", m.pkgManager)
-
-	var cmd *exec.Cmd
-	if m.pkgManager == "apk" {
-		_ = exec.CommandContext(ctx, "apk", "update").Run()
-		cmd = exec.CommandContext(ctx, "apk", "add", "--upgrade", "sing-box")
-	} else {
-		_ = exec.CommandContext(ctx, "opkg", "update").Run()
-		cmd = exec.CommandContext(ctx, "opkg", "install", "--force-reinstall", "sing-box")
-	}
-
-	out, err := cmd.CombinedOutput()
+	latestTag, downloadURL, err := m.fetchLatestXrayRelease(ctx)
 	if err != nil {
-		return fmt.Errorf("ошибка обновления sing-box через %s: %w (вывод: %s)", m.pkgManager, err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("не удалось получить информацию о релизе Xray-core: %w", err)
+	}
+	if downloadURL == "" {
+		return fmt.Errorf("архив для архитектуры %s не найден в релизе %s", xrayReleaseArchSuffix(), latestTag)
 	}
 
-	log.Printf("[INFO] sing-box успешно обновлен через %s", m.pkgManager)
+	tmpZip := filepath.Join("/tmp", fmt.Sprintf("xray_%s.zip", latestTag))
+	defer os.Remove(tmpZip)
+
+	log.Printf("[INFO] Скачивание Xray-core %s: %s", latestTag, downloadURL)
+	if err := m.downloadFile(ctx, downloadURL, tmpZip); err != nil {
+		return fmt.Errorf("сбой загрузки Xray-core: %w", err)
+	}
+
+	r, err := zip.OpenReader(tmpZip)
+	if err != nil {
+		return fmt.Errorf("ошибка открытия архива Xray-core: %w", err)
+	}
+	defer r.Close()
+
+	_ = os.MkdirAll(XrayAssetDir, 0755)
+	tmpBin := XrayBinPath + ".new"
+	extractedBin := false
+
+	for _, f := range r.File {
+		base := filepath.Base(f.Name)
+		if base == "xray" {
+			rc, err := f.Open()
+			if err != nil {
+				return err
+			}
+			out, err := os.OpenFile(tmpBin, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0755)
+			if err != nil {
+				_ = rc.Close()
+				return err
+			}
+			_, copyErr := io.Copy(out, rc)
+			_ = out.Close()
+			_ = rc.Close()
+			if copyErr != nil {
+				_ = os.Remove(tmpBin)
+				return copyErr
+			}
+			extractedBin = true
+		} else if base == "geoip.dat" {
+			rc, err := f.Open()
+			if err == nil {
+				tmpGeo := filepath.Join(XrayAssetDir, "geoip.dat.tmp")
+				if out, oErr := os.OpenFile(tmpGeo, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0644); oErr == nil {
+					_, cErr := io.Copy(out, rc)
+					_ = out.Close()
+					if cErr == nil {
+						_ = os.Rename(tmpGeo, filepath.Join(XrayAssetDir, "geoip.dat"))
+					} else {
+						_ = os.Remove(tmpGeo)
+					}
+				}
+				_ = rc.Close()
+			}
+		}
+	}
+
+	if !extractedBin {
+		return fmt.Errorf("исполняемый файл xray не найден в архиве")
+	}
+
+	if out, vErr := exec.CommandContext(ctx, tmpBin, "version").CombinedOutput(); vErr != nil {
+		_ = os.Remove(tmpBin)
+		return fmt.Errorf("проверка нового бинарника xray провалилась: %w (%s)", vErr, strings.TrimSpace(string(out)))
+	}
+
+	if err := os.Rename(tmpBin, XrayBinPath); err != nil {
+		_ = os.Remove(tmpBin)
+		return fmt.Errorf("ошибка замены %s: %w", XrayBinPath, err)
+	}
+
+	_ = os.MkdirAll(filepath.Dir(XrayVersionFile), 0755)
+	_ = os.WriteFile(XrayVersionFile, []byte(latestTag+"\n"), 0644)
+
+	log.Printf("[INFO] Xray-core успешно обновлен до версии %s", latestTag)
 	return nil
 }
 
 func (m *Manager) UpgradeCores(ctx context.Context, pkgs ...string) error {
-	return m.UpgradeSingBoxCore(ctx)
+	return m.UpgradeXrayCore(ctx)
 }
 
 func (m *Manager) fetchGitHubReleaseByChannel(ctx context.Context) (tag string, pkgAsset releaseAsset, checksumsURL string, err error) {
@@ -740,8 +855,8 @@ func (m *Manager) PerformUpgrade(ctx context.Context, target string) error {
 	}()
 
 	switch target {
-	case "sing-box", "cores":
-		return m.UpgradeSingBoxCore(ctx)
+	case "xray", "cores":
+		return m.UpgradeXrayCore(ctx)
 	case "cheburnet":
 		return m.UpgradePackage(ctx)
 	case "all":
@@ -750,12 +865,12 @@ func (m *Manager) PerformUpgrade(ctx context.Context, target string) error {
 			return fmt.Errorf("ошибка проверки статуса перед обновлением: %w", err)
 		}
 
-		if report.SingBox.HasUpdate {
-			if err := m.UpgradeSingBoxCore(ctx); err != nil {
-				return fmt.Errorf("ошибка обновления ядра sing-box: %w", err)
+		if report.Xray.HasUpdate {
+			if err := m.UpgradeXrayCore(ctx); err != nil {
+				return fmt.Errorf("ошибка обновления ядра Xray-core: %w", err)
 			}
 		} else {
-			log.Printf("[INFO] sing-box уже актуален (%s), пропускаем", report.SingBox.Current)
+			log.Printf("[INFO] Xray-core уже актуален (%s), пропускаем", report.Xray.Current)
 		}
 
 		if report.CheburNet.HasUpdate {
@@ -800,13 +915,13 @@ func (m *Manager) StartAutoUpdateLoop(ctx context.Context, isAutoUpdateEnabled f
 				return
 			}
 
-			needUpgrade := report.CheburNet.HasUpdate || report.SingBox.HasUpdate
+			needUpgrade := report.CheburNet.HasUpdate || report.Xray.HasUpdate
 			if !needUpgrade {
 				return
 			}
 
-			log.Printf("[updater] Найдено обновление (Канал: %s): CheburNet=%v, SingBox=%v",
-				m.updateChannel, report.CheburNet.HasUpdate, report.SingBox.HasUpdate)
+			log.Printf("[updater] Найдено обновление (Канал: %s): CheburNet=%v, Xray=%v",
+				m.updateChannel, report.CheburNet.HasUpdate, report.Xray.HasUpdate)
 
 			upgCtx, upgCancel := context.WithTimeout(ctx, 5*time.Minute)
 			defer upgCancel()

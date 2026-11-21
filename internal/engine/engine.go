@@ -20,5 +20,5 @@ type Engine interface {
 }
 
 func NewEngine(name string) Engine {
-	return NewSingBoxEngine()
+	return NewXrayEngine()
 }

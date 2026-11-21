@@ -41,37 +41,41 @@ return baseclass.extend({
 
         if (!statusDiv) return;
 
-        if (!r || (!r.cheburnet && !r.sing_box)) {
+        var coreComp = r ? (r.xray || r.sing_box) : null;
+
+        if (!r || (!r.cheburnet && !coreComp)) {
             statusDiv.innerHTML = '<span style="color:var(--cb-err-text);">' + _('Не удалось получить данные о версиях релизов.') + '</span>';
             return;
         }
 
         var html = '<ul style="margin:0; padding-left:20px; line-height: 1.8; color:var(--cb-text-main);">';
         html += this.formatComponentStatus('Chebur.NET', r.cheburnet);
-        html += this.formatComponentStatus('Sing-box', r.sing_box);
+        html += this.formatComponentStatus('Xray-core', coreComp);
         html += '</ul>';
 
         var hasAppUpdate = r.cheburnet && r.cheburnet.has_update;
-        var hasSbUpdate = r.sing_box && r.sing_box.installed && r.sing_box.has_update;
+        var hasCoreUpdate = coreComp && coreComp.installed && coreComp.has_update;
 
-        if (!hasAppUpdate && !hasSbUpdate) {
+        if (!hasAppUpdate && !hasCoreUpdate) {
             html += '<div style="margin-top:8px; color:var(--cb-ok-text); font-size:12px;">✔ ' + _('Все компоненты обновлены до актуальных версий.') + '</div>';
         }
         statusDiv.innerHTML = html;
 
         if (btnUpgrade) {
-            btnUpgrade.style.display = (hasAppUpdate || hasSbUpdate) ? 'inline-block' : 'none';
+            btnUpgrade.style.display = (hasAppUpdate || hasCoreUpdate) ? 'inline-block' : 'none';
         }
     },
 
     showUpdateNotification: function(data) {
         if (!data) return;
         var alerts = [];
+        var coreComp = data.xray || data.sing_box;
+
         if (data.cheburnet && data.cheburnet.has_update) {
             alerts.push('Chebur.NET: ' + data.cheburnet.current + ' → ' + data.cheburnet.latest);
         }
-        if (data.sing_box && data.sing_box.installed && data.sing_box.has_update) {
-            alerts.push('Sing-box: ' + data.sing_box.current + ' → ' + data.sing_box.latest);
+        if (coreComp && coreComp.installed && coreComp.has_update) {
+            alerts.push('Xray-core: ' + coreComp.current + ' → ' + coreComp.latest);
         }
         if (alerts.length > 0) {
             var banner = document.getElementById('update-notification-banner');

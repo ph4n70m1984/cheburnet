@@ -23,7 +23,7 @@ import (
 	"github.com/gofiber/fiber/v2"
 )
 
-const TargetConfigPath = "/tmp/run/cheburnet/sing-box.json"
+const TargetConfigPath = "/tmp/run/cheburnet/xray.json"
 
 var (
 	lastActiveNode   string
@@ -123,7 +123,7 @@ func (s *Server) handleStatus(c *fiber.Ctx) error {
 	}
 
 	return c.JSON(fiber.Map{
-		"engine":       "sing-box",
+		"engine":       "xray",
 		"nodes_count":  len(cfg.Nodes),
 		"active_node":  activeNode,
 		"active_group": cfg.ActiveGroup,
