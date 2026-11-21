@@ -5,10 +5,6 @@ set -e
 REPO_CHEBUR="ph4n70m1984/cheburnet"
 REPO_XRAY="${REPO_XRAY:-"XTLS/Xray-core"}"
 
-REPO_PODKOP="${REPO_PODKOP:-"FiyeroT/podkop-engine"}"
-REPO_SB_EXTENDED="${REPO_SB_EXTENDED:-"shtorm-7/sing-box-extended"}"
-REPO_SB_LX="${REPO_SB_LX:-"Leadaxe/sing-box-lx"}"
-
 DEST_FILE="/usr/bin/xray"
 SERVICE_NAME="cheburnet"
 
@@ -51,7 +47,6 @@ fail() {
     exit 1
 }
 
-# 1. Проверка поддержки read -t
 READ_TIMEOUT_SUPPORTED="1"
 _READ_TIMEOUT_TEST=$( (read -r -t 0 _test) 2>&1 </dev/null )
 case "$_READ_TIMEOUT_TEST" in
@@ -71,13 +66,12 @@ read_input() {
     READ_VALUE=$(echo "$READ_VALUE" | tr -d '\r\n ')
 }
 
-# 2. Сетевой транспорт
 if ! command -v wget >/dev/null 2>&1; then
     fail "Утилита wget не найдена в системе."
 fi
 
 FETCH="wget -qO- --no-check-certificate --timeout=15"
-DOWNLOAD="wget -q --no-check-certificate --timeout=120 -O"
+DOWNLOAD="wget --no-check-certificate --timeout=120 -O"
 
 api_get() {
     if [ -n "$GITHUB_TOKEN" ]; then
@@ -107,7 +101,6 @@ setup_fallback_dns() {
     fi
 }
 
-# 3. Определение пакетного менеджера и архитектуры
 PKG_MANAGER=""
 PKG_EXT=""
 if command -v apk >/dev/null 2>&1 && [ "$(command -v apk)" != "/opt/bin/apk" ]; then
@@ -198,7 +191,6 @@ stop_cheburnet_service() {
     setup_fallback_dns
 }
 
-# 4. Выбор канала обновлений
 CURRENT_UCI_CHANNEL=""
 if command -v uci >/dev/null 2>&1 && [ -f "/etc/config/cheburnet" ]; then
     CURRENT_UCI_CHANNEL=$(uci -q get cheburnet.main.update_channel || true)
@@ -227,51 +219,25 @@ case "$CHOICE_CHAN" in
         ;;
 esac
 
-# 5. Функция установки ПОСЛЕДНЕЙ версии Xray-core с GitHub
 install_github_xray() {
-    printf "${C}[*] Запрос информации о последнем релизе Xray-core (${REPO_XRAY})...${N}\n"
-    TARGET_ZIP_PATTERN="Xray-linux-${XRAY_ARCH}.zip"
+    printf "${C}[*] Загрузка последнего релиза Xray-core (${REPO_XRAY})...${N}\n"
+    TARGET_ZIP="Xray-linux-${XRAY_ARCH}.zip"
 
-    # Запрашиваем latest release через GitHub API
-    XRAY_RELEASE_JSON=$(api_get "https://api.github.com/repos/${REPO_XRAY}/releases/latest")
-    if [ -z "$XRAY_RELEASE_JSON" ] || echo "$XRAY_RELEASE_JSON" | grep -q '"message":'; then
-        XRAY_RELEASE_JSON=$(api_get "https://api.github.com/repos/${REPO_XRAY}/releases?per_page=1")
-    fi
-    [ -z "$XRAY_RELEASE_JSON" ] && fail "Не удалось получить метаданные релизов Xray-core с GitHub API."
+    TAG_VAL=$(api_get "https://api.github.com/repos/${REPO_XRAY}/releases/latest" | awk -F'"' '/"tag_name":/ {print $4; exit}')
+    [ -z "$TAG_VAL" ] && TAG_VAL="latest"
 
-    PARSED_INFO=$(echo "$XRAY_RELEASE_JSON" | awk -v pattern="$TARGET_ZIP_PATTERN" '
-        /"tag_name":/ {
-            t = $0
-            sub(/.*"tag_name":[[:space:]]*"/, "", t)
-            sub(/".*/, "", t)
-            if (cur_tag == "") cur_tag = t
-        }
-        /"browser_download_url":/ {
-            u = $0
-            sub(/.*"browser_download_url":[[:space:]]*"/, "", u)
-            sub(/".*/, "", u)
-            if (index(u, pattern) > 0 && found_url == "") {
-                found_url = u
-            }
-        }
-        END {
-            if (found_url != "") print cur_tag "|" found_url
-        }
-    ')
+    URL_VAL="https://github.com/${REPO_XRAY}/releases/latest/download/${TARGET_ZIP}"
+    printf "  Целевой релиз:        ${Y}%s${N} (%s)\n" "$TAG_VAL" "$TARGET_ZIP"
 
-    [ -z "$PARSED_INFO" ] && fail "Не удалось найти файл $TARGET_ZIP_PATTERN в последнем релизе Xray-core."
-
-    TAG_VAL=$(echo "$PARSED_INFO" | cut -d '|' -f 1)
-    URL_VAL=$(echo "$PARSED_INFO" | cut -d '|' -f 2)
-
-    printf "  Обнаружен свежий релиз: ${Y}%s${N} (%s)\n" "$TAG_VAL" "$(basename "$URL_VAL")"
-
-    ZIP_FILE="$WORK_DIR/$(basename "$URL_VAL")"
+    ZIP_FILE="$WORK_DIR/$TARGET_ZIP"
     printf "${C}[*] Скачивание архива ядра...${N}\n"
     $DOWNLOAD "$ZIP_FILE" "$URL_VAL" || fail "Сбой загрузки $URL_VAL"
-    [ -s "$ZIP_FILE" ] || fail "Скачанный архив пуст."
 
-    # Проверка наличия unzip для распаковки
+    FILE_SIZE=$(wc -c < "$ZIP_FILE" 2>/dev/null | tr -d ' ')
+    if [ "${FILE_SIZE:-0}" -lt 5242880 ]; then
+        fail "Скачанный файл повреждён или слишком мал (${FILE_SIZE} байт)."
+    fi
+
     if ! command -v unzip >/dev/null 2>&1; then
         printf "${C}[*] Установка unzip для распаковки архива...${N}\n"
         if [ "$PKG_MANAGER" = "apk" ]; then
@@ -300,10 +266,17 @@ install_github_xray() {
     cp -f "$FOUND_BIN" "$DEST_FILE"
     chmod 755 "$DEST_FILE"
 
-    # Размещение сопутствующих geodata баз если они присутствуют в архиве
     mkdir -p /usr/share/xray
-    [ -f "$EXTRACT_DIR/geosite.dat" ] && cp -f "$EXTRACT_DIR/geosite.dat" /usr/share/xray/
     [ -f "$EXTRACT_DIR/geoip.dat" ] && cp -f "$EXTRACT_DIR/geoip.dat" /usr/share/xray/
+
+    printf "${C}[*] Загрузка актуальной базы доменов geosite.dat (itdoginfo/allow-domains)...${N}\n"
+    if $DOWNLOAD "/usr/share/xray/geosite.dat.tmp" "https://github.com/itdoginfo/allow-domains/releases/latest/download/geosite.dat" && [ -s "/usr/share/xray/geosite.dat.tmp" ]; then
+        mv -f "/usr/share/xray/geosite.dat.tmp" "/usr/share/xray/geosite.dat"
+        date > /usr/share/xray/.itdog_geosite
+    else
+        rm -f "/usr/share/xray/geosite.dat.tmp"
+        [ -f "$EXTRACT_DIR/geosite.dat" ] && cp -f "$EXTRACT_DIR/geosite.dat" /usr/share/xray/
+    fi
 
     NEW_VER=$("$DEST_FILE" version 2>/dev/null | head -n 1 | awk '{print $2}') || true
     [ -z "$NEW_VER" ] && fail "Установленный файл $DEST_FILE не запускается (ошибка архитектуры или libc)."
@@ -314,15 +287,13 @@ install_github_xray() {
     printf "${G}[✓] Xray-core успешно установлен: %s${N}\n\n" "${NEW_VER:-$TAG_VAL}"
 }
 
-# 6. Меню выбора ядра
 DEF_CORE_CHOICE="1"
 
 echo "Операции с ядром маршрутизации:"
 echo "  1) Установить / Обновить последний релиз Xray-core с GitHub [Рекомендуется]"
 echo "  2) Установить Xray-core из репозиториев OpenWrt ($PKG_MANAGER)"
-echo "  3) Установить sing-box (podkop-engine / extended)"
-echo "  0) Пропустить обновление ядра"
-printf "${C}[>] Ваш выбор [0-3] (по умолчанию %s): ${N}" "$DEF_CORE_CHOICE"
+echo "  3) Пропустить обновление ядра"
+printf "${C}[>] Ваш выбор [1-3] (по умолчанию %s): ${N}" "$DEF_CORE_CHOICE"
 read_input 30
 CHOICE_CORE="${READ_VALUE:-$DEF_CORE_CHOICE}"
 
@@ -339,21 +310,17 @@ case "$CHOICE_CORE" in
         else
             opkg update && opkg install xray-core --force-reinstall
         fi
+        mkdir -p /usr/share/xray
+        if $DOWNLOAD "/usr/share/xray/geosite.dat.tmp" "https://github.com/itdoginfo/allow-domains/releases/latest/download/geosite.dat" && [ -s "/usr/share/xray/geosite.dat.tmp" ]; then
+            mv -f "/usr/share/xray/geosite.dat.tmp" "/usr/share/xray/geosite.dat"
+            date > /usr/share/xray/.itdog_geosite
+        fi
         NEW_VER=$("$DEST_FILE" version 2>/dev/null | head -n 1 | awk '{print $2}') || true
         mkdir -p /etc/cheburnet
         echo "${NEW_VER:-установлен}" > /etc/cheburnet/xray-version
         printf "${G}[✓] Репозиторный xray-core установлен: %s${N}\n\n" "${NEW_VER:-готово}"
         ;;
     3)
-        printf "${C}[*] Установка sing-box...${N}\n"
-        stop_cheburnet_service
-        if [ "$PKG_MANAGER" = "apk" ]; then
-            apk add --upgrade sing-box || true
-        else
-            opkg install sing-box || true
-        fi
-        ;;
-    0)
         printf "${Y}[*] Пропуск обновления ядра.${N}\n\n"
         ;;
     *)
@@ -361,7 +328,6 @@ case "$CHOICE_CORE" in
         ;;
 esac
 
-# 7. Проверка системных зависимостей
 printf "${C}[*] Проверка зависимостей (nftables, kmod-nft-tproxy, ip-full, ca-bundle, unzip)...${N}\n"
 if [ "$PKG_MANAGER" = "apk" ]; then
     apk update
@@ -371,7 +337,6 @@ else
     opkg install nftables kmod-nft-tproxy ip-full ca-bundle unzip
 fi
 
-# 8. Поиск и установка пакета Chebur.NET (ветка feat/xray-core)
 printf "\n${C}[*] Получение списка релизов Chebur.NET (ветка feat/xray-core)...${N}\n"
 TARGET_ARCH="${TARGET_PACKAGE_ARCH:-$CHEBUR_ARCH}"
 RELEASES_LIST_JSON=$(api_get "https://api.github.com/repos/${REPO_CHEBUR}/releases?per_page=30")
@@ -399,7 +364,6 @@ if [ -n "$RELEASES_LIST_JSON" ] && ! echo "$RELEASES_LIST_JSON" | grep -q '"mess
                 u_low = tolower(u)
                 tag_low = tolower(cur_tag)
 
-                # Фильтруем пакеты для ветки feat/xray-core
                 if (index(tag_low, "xray") == 0 && index(u_low, "xray") == 0) next
 
                 score = 0
@@ -496,14 +460,12 @@ if [ "$NEED_UPDATE_CHEBUR" = "1" ]; then
     fi
 fi
 
-# 9. Фиксация настроек ядра в UCI
 if command -v uci >/dev/null 2>&1 && [ -f "/etc/config/cheburnet" ]; then
     uci -q set cheburnet.main.engine="xray" || true
     uci -q set cheburnet.main.update_channel="$SELECTED_CHANNEL" || true
     uci -q commit cheburnet || true
 fi
 
-# 10. Финализация прав, каталогов и запуск службы
 mkdir -p /var/etc/cheburnet /var/run/cheburnet
 [ -f /usr/bin/cheburnetd ] && chmod 755 /usr/bin/cheburnetd
 [ -f /etc/init.d/cheburnet ] && chmod 755 /etc/init.d/cheburnet

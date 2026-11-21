@@ -530,6 +530,9 @@ func (a *App) handleSubscriptionAutoUpdate(ctx context.Context, targetSub config
 	_, _ = a.state.Commit(candidate, false)
 	_ = saveNodesCache(candidate.Nodes)
 
+	if a.clashMock != nil {
+		go a.clashMock.TriggerProbe(ctx)
+	}
 	if a.stateController != nil {
 		a.stateController.UpdatePool(candidate)
 		a.stateController.Reassert(ctx)
@@ -679,17 +682,21 @@ func runDaemon() {
 		log.Fatalf("[FATAL] Engine xray failed to start: %v", err)
 	}
 
+	// Слушаем на 0.0.0.0:9090, чтобы запросы /proxies из браузера (LuCI) принимались по LAN IP роутера
 	go func() {
-		if err := clashMock.Start("127.0.0.1:9090"); err != nil {
+		if err := clashMock.Start("0.0.0.0:9090"); err != nil {
 			log.Printf("[INFO] Clash mock server terminated: %v", err)
 		}
 	}()
+	// Запускаем фоновый сквозной HTTP GET пробинг узлов и расчёт активного сервера
+	go clashMock.StartBackgroundProbeLoop(daemonCtx)
 
 	app.rulesCron = network.NewRulesetCron(
 		rulesLoader,
 		allRuleSets,
 		initialConfig.RulesetUpdateInterval,
 		func() error {
+			_ = engine.UpdateCustomGeosite(daemonCtx)
 			return app.reloadActiveEngine(daemonCtx)
 		},
 	)
@@ -830,6 +837,9 @@ func (a *App) reloadActiveEngineLocked(ctx context.Context) error {
 	}
 
 	_, _ = a.state.Commit(&candidate, false)
+	if a.clashMock != nil {
+		go a.clashMock.TriggerProbe(ctx)
+	}
 	return nil
 }
 
@@ -848,7 +858,11 @@ func (a *App) restartActiveEngine(ctx context.Context) error {
 	targetPath := RuntimeConfigPathXray
 	_ = eng.Stop()
 	time.Sleep(100 * time.Millisecond)
-	return eng.Start(ctx, targetPath)
+	err := eng.Start(ctx, targetPath)
+	if err == nil && a.clashMock != nil {
+		go a.clashMock.TriggerProbe(ctx)
+	}
+	return err
 }
 
 func (a *App) startActiveEngine(ctx context.Context) error {
