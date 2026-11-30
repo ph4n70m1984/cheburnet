@@ -1,10 +1,13 @@
 package engine
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -24,6 +27,11 @@ var ErrEngineBusy = errors.New("engine start/stop lifecycle transition already i
 
 type ConfigBuilder interface {
 	Build(cfg *config.CheburConfig, targetPath string) error
+}
+
+// HotReloader описывает движок, поддерживающий применение конфигурации без остановки процесса.
+type HotReloader interface {
+	Reload(ctx context.Context, configPath string) error
 }
 
 type SingBoxEngine struct {
@@ -50,7 +58,7 @@ func NewSingBoxEngine() *SingBoxEngine {
 				IdleConnTimeout:   30 * time.Second,
 				DisableKeepAlives: false,
 			},
-			Timeout: 2 * time.Second,
+			Timeout: 3 * time.Second,
 		},
 	}
 }
@@ -94,6 +102,114 @@ func (s *SingBoxEngine) ValidateConfig(ctx context.Context, configPath string) e
 		}
 		return fmt.Errorf("sing-box check failed: %w (output: %s)", err, strings.TrimSpace(string(out)))
 	}
+	return nil
+}
+
+func (s *SingBoxEngine) isRunningLocked() (int, bool) {
+	if s.cmd != nil && s.cmd.Process != nil {
+		if s.cmd.ProcessState == nil {
+			if err := syscall.Kill(s.cmd.Process.Pid, 0); err == nil {
+				return s.cmd.Process.Pid, true
+			}
+		}
+	}
+
+	data, err := os.ReadFile(SingBoxPIDFile)
+	if err == nil {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 1 {
+			if err := syscall.Kill(pid, 0); err == nil {
+				return pid, true
+			}
+		}
+	}
+
+	return 0, false
+}
+
+// AdoptOrStart проверяет, запущен ли уже sing-box с нужным конфигом (например, после seamless self-exec демона).
+// Если процесс жив, демон продолжает работу с ним без обрыва соединений; иначе запускает новый процесс.
+func (s *SingBoxEngine) AdoptOrStart(ctx context.Context, configPath string) error {
+	s.mu.Lock()
+	if pid, alive := s.isRunningLocked(); alive {
+		if cmdBytes, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", pid)); err == nil {
+			cmdline := string(cmdBytes)
+			if strings.Contains(cmdline, "sing-box") && strings.Contains(cmdline, configPath) {
+				s.mu.Unlock()
+				log.Printf("[sing-box] Adopted existing sing-box process (pid=%d) without traffic interruption", pid)
+				return nil
+			}
+		}
+	}
+	s.mu.Unlock()
+
+	return s.Start(ctx, configPath)
+}
+
+// RestartProcess валидирует конфигурацию новым бинарником и перезапускает только процесс sing-box.
+func (s *SingBoxEngine) RestartProcess(ctx context.Context, configPath string) error {
+	if err := s.ValidateConfig(ctx, configPath); err != nil {
+		return fmt.Errorf("upgraded sing-box binary failed config validation: %w", err)
+	}
+	_ = s.Stop()
+	time.Sleep(100 * time.Millisecond)
+	return s.Start(context.Background(), configPath)
+}
+
+// Reload применяет обновлённый файл конфигурации без остановки процесса sing-box:
+// сначала через Clash API PUT /configs?force=true, при его недоступности — через SIGHUP.
+func (s *SingBoxEngine) Reload(ctx context.Context, configPath string) error {
+	s.mu.Lock()
+	if s.isTransitioning {
+		s.mu.Unlock()
+		return ErrEngineBusy
+	}
+	pid, alive := s.isRunningLocked()
+	var secret string
+	if s.cfg != nil {
+		secret = strings.TrimSpace(s.cfg.ClashAPISecret)
+	}
+	s.mu.Unlock()
+
+	if !alive {
+		return fmt.Errorf("sing-box process is not running")
+	}
+
+	// 1. Основной способ для sing-box 1.12+: горячая перезагрузка через Clash API
+	payload, err := json.Marshal(map[string]string{
+		"path": configPath,
+	})
+	if err == nil {
+		reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+
+		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPut, "http://127.0.0.1:9090/configs?force=true", bytes.NewReader(payload))
+		if reqErr == nil {
+			req.Header.Set("Content-Type", "application/json")
+			if secret != "" {
+				req.Header.Set("Authorization", "Bearer "+secret)
+			}
+
+			resp, doErr := s.client.Do(req)
+			if doErr == nil {
+				bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+				_ = resp.Body.Close()
+
+				if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK {
+					log.Printf("[sing-box] Hot-reloaded config via Clash API (pid=%d, path=%s)", pid, configPath)
+					return nil
+				}
+				log.Printf("[sing-box] Clash API reload returned status %d (%s), trying SIGHUP...",
+					resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
+			}
+		}
+	}
+
+	// 2. Резервный способ: сигнал SIGHUP живому процессу sing-box
+	if sigErr := syscall.Kill(pid, syscall.SIGHUP); sigErr != nil {
+		return fmt.Errorf("SIGHUP reload failed for pid %d: %w", pid, sigErr)
+	}
+
+	log.Printf("[sing-box] Sent SIGHUP hot-reload signal to pid %d", pid)
 	return nil
 }
 
@@ -190,16 +306,22 @@ func (s *SingBoxEngine) Stop() error {
 func (s *SingBoxEngine) stopLocked() error {
 	targetCmd := s.cmd
 	s.cmd = nil
-	_ = os.Remove(SingBoxPIDFile)
 
-	if targetCmd == nil || targetCmd.Process == nil {
-		return nil
+	if targetCmd != nil && targetCmd.Process != nil {
+		_ = os.Remove(SingBoxPIDFile)
+		stopCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
+		defer cancel()
+		return TerminateCmd(stopCtx, targetCmd)
 	}
 
-	stopCtx, cancel := context.WithTimeout(context.Background(), 4*time.Second)
-	defer cancel()
-
-	return TerminateCmd(stopCtx, targetCmd)
+	// Если процесс был унаследован после self-exec (s.cmd == nil), останавливаем его по PID-файлу
+	if data, err := os.ReadFile(SingBoxPIDFile); err == nil {
+		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 1 {
+			killPIDSafely(pid, "/tmp/run/cheburnet/sing-box.json")
+		}
+	}
+	_ = os.Remove(SingBoxPIDFile)
+	return nil
 }
 
 func (s *SingBoxEngine) LastLogs() string {

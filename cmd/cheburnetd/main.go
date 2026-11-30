@@ -503,6 +503,35 @@ func acquirePIDLock(pidPath string) (*os.File, error) {
 	return file, nil
 }
 
+// seamlessSelfExec выполняет бесшовную замену бинарника cheburnetd поверх текущего PID
+// через syscall.Exec без сброса nftables, маршрутов и без остановки процесса sing-box.
+func (a *App) seamlessSelfExec(pidLockFile *os.File) {
+	log.Println("[updater] Initiating seamless self-exec of /usr/bin/cheburnetd (keeping sing-box and nftables active)...")
+
+	if a.server != nil {
+		_ = a.server.Shutdown()
+	}
+
+	if pidLockFile != nil {
+		_ = syscall.Flock(int(pidLockFile.Fd()), syscall.LOCK_UN)
+		_ = pidLockFile.Close()
+	}
+
+	var env []string
+	for _, e := range os.Environ() {
+		if !strings.HasPrefix(e, "CHEBUR_SEAMLESS_EXEC=") {
+			env = append(env, e)
+		}
+	}
+	env = append(env, "CHEBUR_SEAMLESS_EXEC=1")
+
+	argv := []string{"cheburnetd", "start"}
+	if err := syscall.Exec("/usr/bin/cheburnetd", argv, env); err != nil {
+		log.Printf("[updater] ERROR: syscall.Exec failed (%v), falling back to procd restart...", err)
+		_ = service.RestartAsync()
+	}
+}
+
 func (a *App) handleSubscriptionAutoUpdate(ctx context.Context, targetSub config.SubscriptionConfig) {
 	cleanName := strings.TrimSpace(targetSub.Name)
 	cleanName = strings.ReplaceAll(cleanName, "\n", "")
@@ -593,23 +622,38 @@ func (a *App) handleSubscriptionAutoUpdate(ctx context.Context, targetSub config
 }
 
 func runDaemon() {
+	isSeamlessExec := os.Getenv("CHEBUR_SEAMLESS_EXEC") == "1"
+	_ = os.Unsetenv("CHEBUR_SEAMLESS_EXEC")
+
 	pidLockFile, err := acquirePIDLock(PIDFile)
 	if err != nil {
 		log.Fatalf("[FATAL] Startup aborted: %v", err)
 	}
+
+	shouldCleanupOnExit := true
 	defer func() {
+		if !shouldCleanupOnExit {
+			return
+		}
 		_ = syscall.Flock(int(pidLockFile.Fd()), syscall.LOCK_UN)
 		_ = pidLockFile.Close()
 		_ = os.Remove(PIDFile)
 	}()
 
-	network.CleanupRouting()
-	_ = network.FlushNFTRules()
-	network.RestoreDnsmasq()
+	if !isSeamlessExec {
+		network.CleanupRouting()
+		_ = network.FlushNFTRules()
+		network.RestoreDnsmasq()
+	} else {
+		log.Printf("[INFO] Seamless exec startup detected (version: %s): preserving active routing, nftables, and sing-box process", CheburVersion)
+	}
 
 	defer func() {
 		if r := recover(); r != nil {
 			log.Printf("[PANIC RECOVER] %v", r)
+		}
+		if !shouldCleanupOnExit {
+			return
 		}
 		network.CleanupRouting()
 		_ = network.FlushNFTRules()
@@ -651,68 +695,73 @@ func runDaemon() {
 	subWorker := subscription.NewWorker(initialConfig.AutoHWID, initialConfig.CustomHWID, initialConfig.MixedPort, mixedProxyAliveChecker)
 	diskCachedNodes := loadNodesCache()
 
-	switch initialConfig.SourceMode {
-	case "manual":
-		for _, raw := range initialConfig.ManualNodes {
-			raw = strings.TrimSpace(raw)
-			if raw == "" {
-				continue
-			}
-			node, err := uri.ParseNodeURI(raw, initialConfig.AutoHWID, initialConfig.CustomHWID)
-			if err != nil {
-				log.Printf("[ERROR] Failed to parse manual node '%s': %v", raw, err)
-				continue
-			}
-			log.Printf("[INFO] Loaded manual node: %s (%s)", node.Tag, node.Protocol)
-			initialConfig.Nodes = append(initialConfig.Nodes, node)
-		}
-
-	default:
-		for _, sub := range initialConfig.Subscriptions {
-			sub.URL = strings.TrimSpace(sub.URL)
-			if sub.URL == "" || !sub.Enabled {
-				continue
+	if isSeamlessExec && len(diskCachedNodes) > 0 {
+		// При бесшовном перезапуске мгновенно восстанавливаем пул узлов из локального кэша без задержек сети
+		initialConfig.Nodes = diskCachedNodes
+	} else {
+		switch initialConfig.SourceMode {
+		case "manual":
+			for _, raw := range initialConfig.ManualNodes {
+				raw = strings.TrimSpace(raw)
+				if raw == "" {
+					continue
+				}
+				node, err := uri.ParseNodeURI(raw, initialConfig.AutoHWID, initialConfig.CustomHWID)
+				if err != nil {
+					log.Printf("[ERROR] Failed to parse manual node '%s': %v", raw, err)
+					continue
+				}
+				log.Printf("[INFO] Loaded manual node: %s (%s)", node.Tag, node.Protocol)
+				initialConfig.Nodes = append(initialConfig.Nodes, node)
 			}
 
-			cleanName := strings.TrimSpace(sub.Name)
-			prefix := ""
-			if cleanName != "" {
-				prefix = fmt.Sprintf("[%s]", cleanName)
-			}
+		default:
+			for _, sub := range initialConfig.Subscriptions {
+				sub.URL = strings.TrimSpace(sub.URL)
+				if sub.URL == "" || !sub.Enabled {
+					continue
+				}
 
-			log.Printf("[INFO] Fetching subscription [%s]: %s", sub.UserAgent, sub.URL)
-			nodes, err := subWorker.FetchNodes(context.Background(), sub)
-			if err != nil || len(nodes) == 0 {
-				log.Printf("[WARN] Failed to fetch subscription '%s' (%v). Looking up persistent disk cache...", sub.Name, err)
+				cleanName := strings.TrimSpace(sub.Name)
+				prefix := ""
+				if cleanName != "" {
+					prefix = fmt.Sprintf("[%s]", cleanName)
+				}
 
-				var recovered []*config.GenericNode
-				for _, cn := range diskCachedNodes {
-					if cn != nil && prefix != "" && strings.HasPrefix(cn.Tag, prefix) {
-						recovered = append(recovered, cn)
+				log.Printf("[INFO] Fetching subscription [%s]: %s", sub.UserAgent, sub.URL)
+				nodes, err := subWorker.FetchNodes(context.Background(), sub)
+				if err != nil || len(nodes) == 0 {
+					log.Printf("[WARN] Failed to fetch subscription '%s' (%v). Looking up persistent disk cache...", sub.Name, err)
+
+					var recovered []*config.GenericNode
+					for _, cn := range diskCachedNodes {
+						if cn != nil && prefix != "" && strings.HasPrefix(cn.Tag, prefix) {
+							recovered = append(recovered, cn)
+						}
 					}
+
+					if len(recovered) > 0 {
+						log.Printf("[INFO] Recovered %d cached nodes for '%s' from %s", len(recovered), sub.Name, PersistentNodesCachePath)
+						initialConfig.Nodes = append(initialConfig.Nodes, recovered...)
+					} else {
+						log.Printf("[ERROR] No cached nodes found for '%s'", sub.Name)
+					}
+					continue
 				}
 
-				if len(recovered) > 0 {
-					log.Printf("[INFO] Recovered %d cached nodes for '%s' from %s", len(recovered), sub.Name, PersistentNodesCachePath)
-					initialConfig.Nodes = append(initialConfig.Nodes, recovered...)
-				} else {
-					log.Printf("[ERROR] No cached nodes found for '%s'", sub.Name)
-				}
-				continue
+				log.Printf("[INFO] Successfully fetched %d nodes from %s", len(nodes), sub.URL)
+				initialConfig.Nodes = append(initialConfig.Nodes, nodes...)
 			}
 
-			log.Printf("[INFO] Successfully fetched %d nodes from %s", len(nodes), sub.URL)
-			initialConfig.Nodes = append(initialConfig.Nodes, nodes...)
+			if len(initialConfig.Nodes) == 0 && len(diskCachedNodes) > 0 {
+				log.Printf("[CRITICAL] All subscriptions failed to download. Restoring full disk cache (%d nodes)!", len(diskCachedNodes))
+				initialConfig.Nodes = diskCachedNodes
+			}
 		}
 
-		if len(initialConfig.Nodes) == 0 && len(diskCachedNodes) > 0 {
-			log.Printf("[CRITICAL] All subscriptions failed to download. Restoring full disk cache (%d nodes)!", len(diskCachedNodes))
-			initialConfig.Nodes = diskCachedNodes
+		if len(initialConfig.Nodes) > 0 {
+			_ = saveNodesCache(initialConfig.Nodes)
 		}
-	}
-
-	if len(initialConfig.Nodes) > 0 {
-		_ = saveNodesCache(initialConfig.Nodes)
 	}
 
 	log.Printf("[INFO] Total active nodes initialized: %d (source mode: %s)", len(initialConfig.Nodes), initialConfig.SourceMode)
@@ -806,7 +855,7 @@ func runDaemon() {
 	isGlobal := initialConfig.RoutingMode == "global"
 	fullProxyIPs := extractFullProxyIPs(initialConfig.ClientPolicies)
 
-	log.Printf("[INFO] Setting up nftables and routing (ifaces: %v, global: %v, full_proxy clients: %v)...", proxyIfaces, isGlobal, fullProxyIPs)
+	log.Printf("[INFO] Aligning nftables and routing (ifaces: %v, global: %v, full_proxy clients: %v)...", proxyIfaces, isGlobal, fullProxyIPs)
 	if err := network.ApplyNFTRules(proxyIfaces, allSubnets, fullProxyIPs, initialConfig.TProxyPort, isGlobal); err != nil {
 		log.Fatalf("[FATAL] nftables setup error: %v", err)
 	}
@@ -818,8 +867,14 @@ func runDaemon() {
 	daemonCtx, daemonCancel := context.WithCancel(context.Background())
 	defer daemonCancel()
 
-	if err := app.startActiveEngine(daemonCtx); err != nil {
-		log.Fatalf("[FATAL] Engine sing-box failed to start: %v", err)
+	if isSeamlessExec {
+		if err := app.adoptOrStartActiveEngine(daemonCtx); err != nil {
+			log.Fatalf("[FATAL] Engine sing-box failed to adopt/start: %v", err)
+		}
+	} else {
+		if err := app.startActiveEngine(daemonCtx); err != nil {
+			log.Fatalf("[FATAL] Engine sing-box failed to start: %v", err)
+		}
 	}
 
 	app.rulesCron = network.NewRulesetCron(
@@ -845,14 +900,14 @@ func runDaemon() {
 		},
 		func(upgradedTarget string) {
 			if upgradedTarget == "sing-box" {
-				log.Println("[INFO] Restarting sing-box engine after core auto-upgrade...")
-				if err := app.restartActiveEngine(daemonCtx); err != nil {
+				log.Println("[INFO] Restarting sing-box engine process after core auto-upgrade (without reboot)...")
+				if err := app.singboxEng.RestartProcess(daemonCtx, RuntimeConfigPathSingBox); err != nil {
 					log.Printf("[ERROR] Failed to restart sing-box after auto-upgrade: %v", err)
 				}
 				return
 			}
-			log.Println("[INFO] Restarting daemon via procd ubus after auto-upgrade...")
-			_ = service.RestartAsync()
+			log.Println("[INFO] Triggering seamless self-exec (SIGUSR2) after Chebur.NET auto-upgrade...")
+			_ = syscall.Kill(os.Getpid(), syscall.SIGUSR2)
 		},
 	)
 
@@ -882,6 +937,8 @@ func runDaemon() {
 		diagEngine,
 		func(action string) error {
 			switch action {
+			case "reload_config":
+				return app.reloadActiveEngine(daemonCtx)
 			case "restart_engine":
 				return app.restartActiveEngine(daemonCtx)
 			case "reload_firewall":
@@ -934,50 +991,39 @@ func runDaemon() {
 	go app.supervisorLoop(daemonCtx)
 
 	sigChan := make(chan os.Signal, 2)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGUSR2)
 
 	for sig := range sigChan {
 		if sig == syscall.SIGHUP {
 			go func() {
-				if !app.engineOpMu.TryLock() {
-					log.Println("[engine-reload] SIGHUP skipped: reload operation is already in progress")
-					return
-				}
-				defer app.engineOpMu.Unlock()
-
-				log.Println("[INFO] Received SIGHUP: executing soft reload...")
-				if err := app.reloadActiveEngineLocked(daemonCtx); err != nil {
+				log.Println("[INFO] Received SIGHUP: executing synchronized soft reload...")
+				if err := app.reloadActiveEngine(daemonCtx); err != nil {
 					log.Printf("[ERROR] SIGHUP soft reload failed: %v", err)
 				} else {
-					cfg := app.state.Get()
-					if app.stateController != nil {
-						app.stateController.UpdatePool(&cfg)
-						app.stateController.Reassert(daemonCtx)
-					}
-					if app.adaptiveWorker != nil {
-						app.adaptiveWorker.Trigger()
-					}
 					log.Println("[INFO] SIGHUP soft reload completed successfully.")
 				}
 			}()
 			continue
 		}
 
+		if sig == syscall.SIGUSR2 {
+			shouldCleanupOnExit = false
+			daemonCancel()
+			time.Sleep(100 * time.Millisecond)
+			app.seamlessSelfExec(pidLockFile)
+			return
+		}
+
 		break
 	}
 
 	log.Println("[INFO] Shutting down Chebur.NET...")
-	// 1. Немедленно отменяем контекст, останавливая все горутины и supervisorLoop
 	daemonCancel()
 	time.Sleep(100 * time.Millisecond)
 
-	// 2. Штатная остановка API и сервера подписок
 	_ = srv.Shutdown()
-
-	// 3. Гарантированная остановка ядра проксирования
 	app.stopActiveEngine()
 
-	// 4. Очистка Netfilter, policy routing и возврат настроек DNS
 	network.CleanupRouting()
 	_ = network.FlushNFTRules()
 	network.RestoreDnsmasq()
@@ -1017,6 +1063,41 @@ func (a *App) reloadActiveEngine(ctx context.Context) error {
 	return a.reloadActiveEngineLocked(ctx)
 }
 
+func subscriptionsEqual(a, b []config.SubscriptionConfig) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].URL != b[i].URL ||
+			a[i].Name != b[i].Name ||
+			a[i].Enabled != b[i].Enabled ||
+			a[i].FilterMode != b[i].FilterMode ||
+			a[i].UserAgent != b[i].UserAgent ||
+			a[i].HWID != b[i].HWID ||
+			len(a[i].ExcludeRegex) != len(b[i].ExcludeRegex) {
+			return false
+		}
+		for j := range a[i].ExcludeRegex {
+			if a[i].ExcludeRegex[j] != b[i].ExcludeRegex[j] {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func stringSlicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
 func (a *App) reloadActiveEngineLocked(ctx context.Context) error {
 	previousConfig := a.state.Get()
 
@@ -1026,7 +1107,52 @@ func (a *App) reloadActiveEngineLocked(ctx context.Context) error {
 	}
 
 	candidate := *diskCfg
-	candidate.Nodes = previousConfig.Nodes
+
+	// Проверяем изменения подписок, ручных нод, фильтров RegExp или параметров HWID
+	subsChanged := !subscriptionsEqual(candidate.Subscriptions, previousConfig.Subscriptions) ||
+		!stringSlicesEqual(candidate.ManualNodes, previousConfig.ManualNodes) ||
+		candidate.SourceMode != previousConfig.SourceMode ||
+		candidate.AutoHWID != previousConfig.AutoHWID ||
+		candidate.CustomHWID != previousConfig.CustomHWID
+
+	if subsChanged && a.subWorker != nil {
+		var refreshed []*config.GenericNode
+		if strings.EqualFold(candidate.SourceMode, "manual") {
+			for _, raw := range candidate.ManualNodes {
+				if node, parseErr := uri.ParseNodeURI(raw, candidate.AutoHWID, candidate.CustomHWID); parseErr == nil {
+					refreshed = append(refreshed, node)
+				}
+			}
+		} else {
+			for _, raw := range candidate.ManualNodes {
+				if node, parseErr := uri.ParseNodeURI(raw, candidate.AutoHWID, candidate.CustomHWID); parseErr == nil {
+					refreshed = append(refreshed, node)
+				}
+			}
+			for _, sub := range candidate.Subscriptions {
+				if strings.TrimSpace(sub.URL) == "" || !sub.Enabled {
+					continue
+				}
+				if nodes, fetchErr := a.subWorker.FetchNodes(ctx, sub); fetchErr == nil && len(nodes) > 0 {
+					refreshed = append(refreshed, nodes...)
+				} else {
+					prefix := fmt.Sprintf("[%s] ", strings.TrimSpace(sub.Name))
+					for _, oldNode := range previousConfig.Nodes {
+						if sub.Name != "" && strings.HasPrefix(oldNode.Tag, prefix) {
+							refreshed = append(refreshed, oldNode)
+						}
+					}
+				}
+			}
+		}
+		if len(refreshed) > 0 {
+			candidate.Nodes = refreshed
+		}
+	}
+
+	if len(candidate.Nodes) == 0 {
+		candidate.Nodes = previousConfig.Nodes
+	}
 	if len(candidate.Nodes) == 0 {
 		candidate.Nodes = loadNodesCache()
 	}
@@ -1161,6 +1287,33 @@ func (a *App) restartActiveEngine(ctx context.Context) error {
 	targetPath := RuntimeConfigPathSingBox
 	_ = eng.Stop()
 	return eng.Start(ctx, targetPath)
+}
+
+func (a *App) adoptOrStartActiveEngine(ctx context.Context) error {
+	a.engineOpMu.Lock()
+	defer a.engineOpMu.Unlock()
+
+	a.mu.RLock()
+	cfg := a.state.Get()
+	a.mu.RUnlock()
+
+	targetPath := RuntimeConfigPathSingBox
+
+	if err := a.singboxEng.EnsureAssets(ctx); err != nil {
+		return fmt.Errorf("ensure assets for sing-box failed: %w", err)
+	}
+
+	if _, statErr := os.Stat(targetPath); statErr != nil {
+		if err := a.singboxEng.BuildConfig(&cfg, targetPath); err != nil {
+			return fmt.Errorf("build sing-box config failed: %w", err)
+		}
+	}
+
+	if err := a.singboxEng.ValidateConfig(ctx, targetPath); err != nil {
+		return fmt.Errorf("sing-box validate config failed: %w", err)
+	}
+
+	return a.singboxEng.AdoptOrStart(ctx, targetPath)
 }
 
 func (a *App) startActiveEngine(ctx context.Context) error {

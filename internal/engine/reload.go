@@ -22,7 +22,6 @@ var (
 	ErrReloadInProgress = errors.New("engine reload is already in progress")
 
 	// gatesMu и gates обеспечивают независимую сериализацию перезагрузки для каждого движка.
-	// Набор движков в демоне фиксирован, поэтому утечки памяти в таблице не происходит.
 	gatesMu sync.Mutex
 	gates   = make(map[string]chan struct{})
 )
@@ -40,8 +39,8 @@ func getGate(name string) chan struct{} {
 }
 
 // SafeReload атомарно генерирует новый конфиг, валидирует его силами ядра, проверяет на идентичность,
-// применяет без простоя при отсутствии изменений, а при их наличии выполняет быстрый рестарт
-// с активным опросом готовности портов и откатом на резервную копию при сбое.
+// применяет изменения на лету без остановки процесса (через HotReloader) и выполняет fallback на
+// быстрый рестарт с откатом на резервную копию только при необходимости.
 func SafeReload(ctx context.Context, eng Engine, cfg *config.CheburConfig, targetPath string) error {
 	gate := getGate(eng.Name())
 
@@ -61,7 +60,6 @@ func SafeReload(ctx context.Context, eng Engine, cfg *config.CheburConfig, targe
 	stagingPath := strings.TrimSuffix(targetPath, ".json") + ".new.json"
 	backupPath := strings.TrimSuffix(targetPath, ".json") + ".bak.json"
 
-	// Страховка от зависших временных файлов при ранних return / panic
 	defer os.Remove(stagingPath)
 
 	// 1. Pre-flight: сборка конфигурации во временный staging-файл
@@ -74,9 +72,9 @@ func SafeReload(ctx context.Context, eng Engine, cfg *config.CheburConfig, targe
 		return fmt.Errorf("binary validation failed for %s: %w (active process untouched)", eng.Name(), err)
 	}
 
-	// 3. No-op проверка: если скомпилированный конфиг байт-в-байт совпадает с активным, рестарт пропускается
+	// 3. No-op проверка: если скомпилированный конфиг байт-в-байт совпадает с активным, перезагрузка пропускается
 	if isConfigIdentical(stagingPath, targetPath) {
-		log.Printf("[engine-reload] Generated config is identical to active config (%s). Skipping process restart.", targetPath)
+		log.Printf("[engine-reload] Generated config is identical to active config (%s). Skipping reload.", targetPath)
 		return nil
 	}
 
@@ -102,16 +100,26 @@ func SafeReload(ctx context.Context, eng Engine, cfg *config.CheburConfig, targe
 		log.Printf("[engine-reload] warning: dir sync failed for %s: %v", targetPath, err)
 	}
 
-	// 7. Остановка текущего процесса ядра
+	// 7. Горячее применение конфигурации без остановки процесса (zero-downtime)
+	if hr, ok := eng.(HotReloader); ok {
+		if err := hr.Reload(ctx, targetPath); err == nil {
+			if readyErr := waitForEngineReady(ctx, cfg, 3*time.Second); readyErr == nil {
+				log.Printf("[engine-reload] Engine %s hot-reloaded without process restart", eng.Name())
+				return nil
+			}
+			log.Printf("[engine-reload] warning: hot-reload succeeded but readiness probe failed for %s, falling back to restart", eng.Name())
+		} else {
+			log.Printf("[engine-reload] info: hot-reload unavailable for %s (%v), performing full process restart", eng.Name(), err)
+		}
+	}
+
+	// 8. Fallback: полная перезагрузка процесса ядра (если ядро не было запущено или изменились параметры listener/ports)
 	if err := eng.Stop(); err != nil {
 		log.Printf("[engine-reload] warning: stop returned error for %s: %v", eng.Name(), err)
 	}
 
-	// Амортизационная пауза: даем сетевому стеку ядра ОС завершить очистку сокетов
 	time.Sleep(50 * time.Millisecond)
 
-	// 8. Запуск обновленного ядра с долгоживущим context.Background(),
-	// чтобы отмена родительского reloadCtx (например, таймаут HTTP-клиента) не убила работающий сервис
 	startCtx := context.Background()
 	if err := eng.Start(startCtx, targetPath); err != nil {
 		return triggerRollback(eng, targetPath, backupPath, hasBackup, fmt.Errorf("engine start failed: %w", err))
@@ -119,7 +127,6 @@ func SafeReload(ctx context.Context, eng Engine, cfg *config.CheburConfig, targe
 
 	// 9. Активный readiness polling локальных портов
 	if err := waitForEngineReady(ctx, cfg, 5*time.Second); err != nil {
-		// Дифференцируем отмену контекста демона (SIGTERM / graceful shutdown) от сбоя готовности портов
 		if ctx.Err() != nil {
 			log.Printf("[engine-reload] WARNING: reload aborted by parent context after engine start; "+
 				"engine %s is running with unverified health, rollback skipped: %v", eng.Name(), ctx.Err())
@@ -130,7 +137,7 @@ func SafeReload(ctx context.Context, eng Engine, cfg *config.CheburConfig, targe
 		return triggerRollback(eng, targetPath, backupPath, hasBackup, fmt.Errorf("readiness check failed: %w", err))
 	}
 
-	log.Printf("[engine-reload] Engine %s successfully reloaded and healthy", eng.Name())
+	log.Printf("[engine-reload] Engine %s successfully restarted and healthy", eng.Name())
 	return nil
 }
 
@@ -244,23 +251,19 @@ func copyFileAtomic(src, dst string) error {
 		return err
 	}
 
-	// 1. Применяем права доступа к метаданным inode
 	if err := tmpFile.Chmod(info.Mode().Perm()); err != nil {
 		return err
 	}
 
-	// 2. Сбрасываем данные и метаданные на физический носитель
 	if err := tmpFile.Sync(); err != nil {
 		return err
 	}
 
-	// 3. Закрываем дескриптор перед переименованием
 	if err := tmpFile.Close(); err != nil {
 		return err
 	}
 	closed = true
 
-	// 4. Атомарная замена файла и синхронизация родительской директории
 	if err := os.Rename(tmpName, dst); err != nil {
 		return err
 	}

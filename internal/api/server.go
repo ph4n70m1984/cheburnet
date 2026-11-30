@@ -5,8 +5,10 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 	"time"
 
 	"cheburnet/internal/config"
@@ -350,10 +352,20 @@ func (s *Server) setupRoutes() {
 						return
 					}
 
-					if tgt == "cheburnet" || tgt == "all" {
-						time.Sleep(1 * time.Second)
-						log.Printf("[INFO] Restarting daemon via procd ubus after upgrade...")
-						_ = service.RestartAsync()
+					switch tgt {
+					case "sing-box", "cores":
+						eng := s.getEngine()
+						if eng != nil {
+							_ = eng.Stop()
+							time.Sleep(100 * time.Millisecond)
+							_ = eng.Start(context.Background(), TargetConfigPath)
+						}
+					case "cheburnet", "all":
+						time.Sleep(400 * time.Millisecond)
+						log.Printf("[INFO] Triggering seamless self-exec (SIGUSR2) after WebSocket upgrade...")
+						if err := syscall.Kill(os.Getpid(), syscall.SIGUSR2); err != nil {
+							_ = service.RestartAsync()
+						}
 					}
 				}(target)
 			}

@@ -9,15 +9,18 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"cheburnet/internal/config"
 	"cheburnet/internal/engine"
 	"cheburnet/internal/engine/adaptive"
+	"cheburnet/internal/service"
 	"cheburnet/pkg/uri"
 
 	"github.com/gofiber/fiber/v2"
@@ -34,6 +37,21 @@ type DelayResult struct {
 	Delay   *int   `json:"delay"`
 	Status  string `json:"status,omitempty"`
 	Message string `json:"message,omitempty"`
+}
+
+func persistNodesCache(nodes []*config.GenericNode) {
+	if len(nodes) == 0 {
+		return
+	}
+	_ = os.MkdirAll("/etc/cheburnet", 0755)
+	data, err := json.MarshalIndent(nodes, "", "  ")
+	if err != nil {
+		return
+	}
+	tmpPath := "/etc/cheburnet/nodes_cache.json.tmp"
+	if err := os.WriteFile(tmpPath, data, 0644); err == nil {
+		_ = os.Rename(tmpPath, "/etc/cheburnet/nodes_cache.json")
+	}
 }
 
 func (s *Server) clashRequest(ctx context.Context, method, path string, body []byte) (*http.Response, error) {
@@ -53,7 +71,6 @@ func (s *Server) clashRequest(ctx context.Context, method, path string, body []b
 	}
 
 	cfg := s.state.Get()
-	// Если пароль не задан, заголовок Authorization не передаётся
 	if secret := strings.TrimSpace(cfg.ClashAPISecret); secret != "" {
 		req.Header.Set("Authorization", "Bearer "+secret)
 	}
@@ -301,21 +318,31 @@ func (s *Server) handleAddNode(c *fiber.Ctx) error {
 	if err != nil {
 		log.Printf("[WARN] State commit warning: %v", err)
 	}
+	persistNodesCache(committed.Nodes)
 
 	return c.JSON(fiber.Map{"status": "ok", "node": node, "total_nodes": len(committed.Nodes)})
 }
 
 func (s *Server) handleUpdateSubscriptions(c *fiber.Ctx) error {
+	ctx, cancel := context.WithTimeout(c.Context(), 20*time.Second)
+	defer cancel()
+
+	_ = exec.CommandContext(ctx, "uci", "commit", "cheburnet").Run()
+
+	prevCfg := s.state.Get()
 	candidate := s.state.Clone()
 
 	uciStorage := config.NewUCIStorage()
-	freshCfg, err := uciStorage.Load()
-	if err == nil && freshCfg != nil {
-		candidate.RuleSets = freshCfg.RuleSets
+	if freshCfg, err := uciStorage.Load(); err == nil && freshCfg != nil {
 		candidate.Subscriptions = freshCfg.Subscriptions
 		candidate.ManualNodes = freshCfg.ManualNodes
+		candidate.AutoHWID = freshCfg.AutoHWID
+		candidate.CustomHWID = freshCfg.CustomHWID
+		candidate.RuleSets = freshCfg.RuleSets
 		candidate.RulesetUpdateInterval = freshCfg.RulesetUpdateInterval
 		candidate.ClashAPISecret = freshCfg.ClashAPISecret
+		candidate.NodeGroups = freshCfg.NodeGroups
+		candidate.Groups = freshCfg.Groups
 	}
 
 	var allNodes []*config.GenericNode
@@ -326,30 +353,43 @@ func (s *Server) handleUpdateSubscriptions(c *fiber.Ctx) error {
 		}
 	}
 
+	updatedSubs := 0
 	for _, sub := range candidate.Subscriptions {
-		if sub.URL == "" || !sub.Enabled {
+		if strings.TrimSpace(sub.URL) == "" || !sub.Enabled {
 			continue
 		}
-		nodes, err := s.subWorker.FetchNodes(c.Context(), sub)
-		if err == nil {
+		nodes, err := s.subWorker.FetchNodes(ctx, sub)
+		if err == nil && len(nodes) > 0 {
 			allNodes = append(allNodes, nodes...)
+			updatedSubs++
+		} else {
+			log.Printf("[api] subscription '%s' fetch failed (%v), keeping cached nodes", sub.Name, err)
+			prefix := fmt.Sprintf("[%s] ", strings.TrimSpace(sub.Name))
+			for _, oldNode := range prevCfg.Nodes {
+				if sub.Name != "" && strings.HasPrefix(oldNode.Tag, prefix) {
+					allNodes = append(allNodes, oldNode)
+				}
+			}
 		}
 	}
 
 	candidate.Nodes = allNodes
 
 	eng := s.getEngine()
-	if err := engine.SafeReload(c.Context(), eng, candidate, TargetConfigPath); err != nil {
-		log.Printf("[api] update subscriptions reload error: %v", err)
-		return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-			"error": "Failed to safely apply updated subscriptions: " + err.Error(),
-		})
+	if eng != nil && len(candidate.Nodes) > 0 {
+		if err := engine.SafeReload(ctx, eng, candidate, TargetConfigPath); err != nil {
+			log.Printf("[api] update subscriptions hot-reload error: %v", err)
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+				"error": "Failed to hot-reload updated subscriptions: " + err.Error(),
+			})
+		}
 	}
 
 	committed, err := s.state.Commit(candidate, false)
 	if err != nil {
 		log.Printf("[WARN] State commit warning: %v", err)
 	}
+	persistNodesCache(committed.Nodes)
 
 	if s.rulesCron != nil {
 		s.rulesCron.UpdateRulesets(committed.RuleSets)
@@ -360,8 +400,15 @@ func (s *Server) handleUpdateSubscriptions(c *fiber.Ctx) error {
 		s.adaptiveWorker.Trigger()
 	}
 
+	go func() {
+		bgCtx, bgCancel := context.WithTimeout(context.Background(), 6*time.Second)
+		defer bgCancel()
+		_, _ = s.clashRequest(bgCtx, http.MethodGet, "/proxies/auto/delay?url=http://cp.cloudflare.com/generate_204&timeout=3000", nil)
+	}()
+
 	return c.JSON(fiber.Map{
 		"status":         "ok",
+		"updated_subs":   updatedSubs,
 		"total_nodes":    len(committed.Nodes),
 		"total_rulesets": len(committed.RuleSets),
 		"rulesets":       committed.RuleSets,
@@ -455,6 +502,7 @@ func (s *Server) handleAddSource(c *fiber.Ctx) error {
 	if err != nil {
 		log.Printf("[WARN] State commit warning: %v", err)
 	}
+	persistNodesCache(committed.Nodes)
 
 	if s.adaptiveWorker != nil {
 		s.adaptiveWorker.Trigger()
@@ -467,11 +515,25 @@ func (s *Server) handleAddSource(c *fiber.Ctx) error {
 }
 
 func (s *Server) handleReloadConfig(c *fiber.Ctx) error {
-	ctx, cancel := context.WithTimeout(c.Context(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(c.Context(), 15*time.Second)
 	defer cancel()
 
 	if err := exec.CommandContext(ctx, "uci", "commit", "cheburnet").Run(); err != nil {
 		log.Printf("[WARN] uci commit returned error: %v", err)
+	}
+
+	if s.onAction != nil {
+		if err := s.onAction("reload_config"); err != nil {
+			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+				"error": "Failed to hot-reload configuration: " + err.Error(),
+			})
+		}
+		cfg := s.state.Get()
+		return c.JSON(fiber.Map{
+			"status":  "ok",
+			"message": "Configuration hot-reloaded without reboot",
+			"nodes":   len(cfg.Nodes),
+		})
 	}
 
 	uciStorage := config.NewUCIStorage()
@@ -482,35 +544,39 @@ func (s *Server) handleReloadConfig(c *fiber.Ctx) error {
 		})
 	}
 
+	prevCfg := s.state.Get()
 	candidate := s.state.Clone()
 	*candidate = *newCfg
 
 	var allNodes []*config.GenericNode
-
 	for _, raw := range candidate.ManualNodes {
 		if node, err := uri.ParseNodeURI(raw, candidate.AutoHWID, candidate.CustomHWID); err == nil {
 			allNodes = append(allNodes, node)
 		}
 	}
-
 	for _, sub := range candidate.Subscriptions {
 		if sub.URL == "" || !sub.Enabled {
 			continue
 		}
-		subNodes, err := s.subWorker.FetchNodes(c.Context(), sub)
+		subNodes, err := s.subWorker.FetchNodes(ctx, sub)
 		if err == nil {
 			allNodes = append(allNodes, subNodes...)
+		} else {
+			prefix := fmt.Sprintf("[%s] ", strings.TrimSpace(sub.Name))
+			for _, oldNode := range prevCfg.Nodes {
+				if sub.Name != "" && strings.HasPrefix(oldNode.Tag, prefix) {
+					allNodes = append(allNodes, oldNode)
+				}
+			}
 		}
 	}
-
 	candidate.Nodes = allNodes
 
 	eng := s.getEngine()
-
 	if len(candidate.Nodes) > 0 {
-		if err := engine.SafeReload(c.Context(), eng, candidate, TargetConfigPath); err != nil {
+		if err := engine.SafeReload(ctx, eng, candidate, TargetConfigPath); err != nil {
 			return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
-				"error": "Failed to safely reload engine: " + err.Error(),
+				"error": "Failed to hot-reload engine: " + err.Error(),
 			})
 		}
 	} else {
@@ -521,19 +587,11 @@ func (s *Server) handleReloadConfig(c *fiber.Ctx) error {
 	if err != nil {
 		log.Printf("[WARN] State commit warning: %v", err)
 	}
-
-	if s.rulesCron != nil {
-		s.rulesCron.UpdateRulesets(committed.RuleSets)
-		s.rulesCron.SetInterval(committed.RulesetUpdateInterval)
-	}
-
-	if s.adaptiveWorker != nil {
-		s.adaptiveWorker.Trigger()
-	}
+	persistNodesCache(committed.Nodes)
 
 	return c.JSON(fiber.Map{
 		"status":  "ok",
-		"message": "Configuration reloaded successfully",
+		"message": "Configuration hot-reloaded without reboot",
 		"nodes":   len(committed.Nodes),
 	})
 }
@@ -566,9 +624,13 @@ func (s *Server) handlePerformUpdate(c *fiber.Ctx) error {
 
 		switch body.Target {
 		case "sing-box", "cores":
-			log.Println("[INFO] Sing-box core upgraded. Restarting active engine process...")
+			log.Println("[INFO] Sing-box core upgraded. Restarting sing-box process without reboot...")
 			eng := s.getEngine()
 			if eng != nil {
+				if err := eng.ValidateConfig(ctx, TargetConfigPath); err != nil {
+					log.Printf("[ERROR] Upgraded sing-box failed config validation: %v", err)
+					return
+				}
 				_ = eng.Stop()
 				time.Sleep(100 * time.Millisecond)
 				if err := eng.Start(context.Background(), TargetConfigPath); err != nil {
@@ -579,17 +641,18 @@ func (s *Server) handlePerformUpdate(c *fiber.Ctx) error {
 			}
 
 		case "cheburnet", "all":
-			log.Println("[INFO] Package upgrade completed. Restarting service via init script...")
-			time.Sleep(1 * time.Second)
-			restartCtx, restartCancel := context.WithTimeout(context.Background(), 10*time.Second)
-			defer restartCancel()
-			_ = exec.CommandContext(restartCtx, "/etc/init.d/cheburnet", "restart").Run()
+			log.Println("[INFO] Upgrade completed. Triggering seamless self-exec (SIGUSR2) without reboot...")
+			time.Sleep(400 * time.Millisecond)
+			if err := syscall.Kill(os.Getpid(), syscall.SIGUSR2); err != nil {
+				log.Printf("[WARN] SIGUSR2 self-exec failed (%v), falling back to procd restart...", err)
+				_ = service.RestartAsync()
+			}
 		}
 	}()
 
 	return c.JSON(fiber.Map{
 		"status":  "in_progress",
-		"message": "Update process started in background",
+		"message": "Seamless update process started in background (no reboot required)",
 		"target":  body.Target,
 	})
 }

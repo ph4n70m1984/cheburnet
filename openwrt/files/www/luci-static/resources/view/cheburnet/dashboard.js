@@ -307,11 +307,28 @@ return view.extend({
             };
         }
 
+        window.cheburRefreshDashboardUI = function() {
+            if (nodesModule && typeof nodesModule.refreshNodes === 'function') {
+                nodesModule.refreshNodes();
+            } else if (nodesModule && typeof nodesModule.loadNodes === 'function') {
+                nodesModule.loadNodes();
+            }
+            if (telemetryModule && typeof telemetryModule.refreshStatus === 'function') {
+                telemetryModule.refreshStatus();
+            }
+            window.dispatchEvent(new CustomEvent('cheburnet:reloaded'));
+        };
+
         window.cheburManageService = function(action) {
             var labels = {
                 'start': _('Запуск службы...'),
                 'stop': _('Остановка службы...'),
                 'restart': _('Перезапуск службы...')
+            };
+            var doneLabels = {
+                'start': _('Служба Chebur.NET запущена'),
+                'stop': _('Служба Chebur.NET остановлена'),
+                'restart': _('Служба Chebur.NET перезапущена')
             };
 
             ui.showIndicator('chebur-service-mgr', labels[action] || _('Выполнение...'));
@@ -320,7 +337,8 @@ return view.extend({
                 .then(function() {
                     setTimeout(function() {
                         ui.hideIndicator('chebur-service-mgr');
-                        window.location.reload();
+                        ui.addNotification(null, E('p', {}, doneLabels[action] || _('Команда выполнена')), 'info');
+                        window.cheburRefreshDashboardUI();
                     }, 1200);
                 })
                 .catch(function(err) {
@@ -368,19 +386,20 @@ return view.extend({
             var statusDiv = document.getElementById('ws-update-status');
             var btnUpgrade = document.getElementById('ws-btn-upgrade');
             if (statusDiv) {
-                statusDiv.innerHTML = '<span style="color:var(--cb-text-accent);">' + _('Процесс обновления запущен в фоне. Демон перезапустится автоматически...') + '</span>';
+                statusDiv.innerHTML = '<span style="color:var(--cb-text-accent);">' + _('Скачивание и установка обновления без перезагрузки роутера...') + '</span>';
             }
             if (btnUpgrade) {
                 btnUpgrade.style.display = 'none';
             }
 
+            var host = window.location.hostname;
             var apiToken = uci.get('cheburnet', 'main', 'api_token') || '';
             var headers = { 'Content-Type': 'application/json' };
             if (apiToken) {
                 headers['X-API-Token'] = apiToken;
             }
 
-            fetch('http://' + window.location.hostname + ':8088/api/v1/updates/upgrade', {
+            fetch('http://' + host + ':8088/api/v1/updates/upgrade', {
                 method: 'POST',
                 headers: headers,
                 body: JSON.stringify({ target: 'all' })
@@ -395,7 +414,36 @@ return view.extend({
                         btnUpgrade.style.display = 'inline-block';
                     }
                     ui.addNotification(null, E('p', {}, _('Ошибка обновления: ') + data.error), 'error');
+                    return;
                 }
+
+                var attempts = 0;
+                var maxAttempts = 45;
+                var pollTimer = setInterval(function() {
+                    attempts++;
+                    fetch('http://' + host + ':8088/api/v1/updates/check', {
+                        headers: apiToken ? { 'X-API-Token': apiToken } : {}
+                    })
+                    .then(function(r) { return r.ok ? r.json() : null; })
+                    .then(function(rep) {
+                        if (!rep) return;
+                        var stillHasUpdates = (rep.cheburnet && rep.cheburnet.has_update) || (rep.sing_box && rep.sing_box.has_update);
+                        if (!stillHasUpdates || attempts >= maxAttempts) {
+                            clearInterval(pollTimer);
+                            if (telemetryModule && typeof telemetryModule.renderUpdateReport === 'function') {
+                                telemetryModule.renderUpdateReport(rep);
+                            }
+                            if (statusDiv && !stillHasUpdates) {
+                                statusDiv.innerHTML = '<span style="color:var(--cb-ok-text);">✔ ' + _('Обновление успешно установлено без перезагрузки!') + '</span>';
+                            }
+                            ui.addNotification(null, E('p', {}, _('Обновление Chebur.NET и ядра завершено без перезагрузки')), 'info');
+                            window.cheburRefreshDashboardUI();
+                        }
+                    })
+                    .catch(function() {
+                        // Во время бесшовного self-exec (50-100 мс) запрос может кратковременно прерваться — продолжаем опрос
+                    });
+                }, 2000);
             })
             .catch(function(err) {
                 if (statusDiv) {
@@ -703,7 +751,6 @@ return view.extend({
             o.value(cat.tag, cat.tag + ' — ' + cat.title);
         });
 
-        // Поля ввода списков в столбик
         o = s.taboption('routing_rules', form.TextValue, 'custom_domains', _('Список доменов'));
         setupMultiLineOption(o, 'example.com\nsub.domain.org\n*.google.com');
 
@@ -727,7 +774,6 @@ return view.extend({
         o.value('1.1.1.1', 'Cloudflare');
         o.default = '77.88.8.8';
 
-        // Выбор системных сетевых интерфейсов ядра Linux (br-lan, wg0 и др.)
         o = s.taboption('dns_settings', widgets.DeviceSelect, 'proxy_ifaces', _('Интерфейсы для проксирования (TProxy)'));
         o.multiple = true;
         o.noaliases = true;
@@ -1002,7 +1048,6 @@ return view.extend({
         o.value('PROXY', _('PROXY / AUTO'));
         o.value('direct-out', _('Direct'));
 
-        // ДИНАМИЧЕСКИ ДОБАВЛЯЕМ ВСЕ СОЗДАННЫЕ NODE_GROUP ИЗ UCI
         if (Array.isArray(uciGroups)) {
             uciGroups.forEach(function(g) {
                 if (g.name) {
@@ -1026,7 +1071,6 @@ return view.extend({
             })
             .catch(function() {});
 
-        // Дополнительные домены и подсети внутри Route Policies
         o = routeSec.option(form.TextValue, 'custom_domains', _('Дополнительные домены'));
         setupMultiLineOption(o, 'example.com\nsub.domain.org');
         o.modalonly = true;
@@ -1070,24 +1114,35 @@ return view.extend({
     },
 
     handleSaveApply: function(ev, mode) {
-        ui.showIndicator('saving-cheburnet', _('Сохранение конфигурации...'));
+        ui.showIndicator('saving-cheburnet', _('Применение конфигурации без перезагрузки...'));
         return this.handleSave(ev).then(function() {
             return uci.save().then(function() {
                 return uci.apply().then(function() {
-                    var token = uci.get('cheburnet', 'main', 'api_token') || '';
-                    var headers = {};
-                    if (token) {
-                        headers['X-API-Token'] = token;
-                    }
-                    return fetch('http://' + window.location.hostname + ':8088/api/v1/reload', {
-                        method: 'POST',
-                        headers: headers
-                    }).then(function() {
-                        ui.hideIndicator('saving-cheburnet');
-                        window.location.reload();
-                    }).catch(function() {
-                        ui.hideIndicator('saving-cheburnet');
-                        window.location.reload();
+                    uci.unload('cheburnet');
+                    return uci.load('cheburnet').then(function() {
+                        var token = uci.get('cheburnet', 'main', 'api_token') || '';
+                        var headers = {};
+                        if (token) {
+                            headers['X-API-Token'] = token;
+                        }
+                        return fetch('http://' + window.location.hostname + ':8088/api/v1/reload', {
+                            method: 'POST',
+                            headers: headers
+                        }).then(function(r) {
+                            return r.json().catch(function() { return {}; });
+                        }).then(function(res) {
+                            ui.hideIndicator('saving-cheburnet');
+                            if (res && res.error) {
+                                ui.addNotification(null, E('p', {}, _('Ошибка применения: ') + res.error), 'error');
+                            } else {
+                                ui.addNotification(null, E('p', {}, _('Настройки применены на горячую (узлов: ') + (res.nodes || 0) + ')'), 'info');
+                            }
+                            window.cheburRefreshDashboardUI();
+                            setTimeout(window.cheburRefreshDashboardUI, 500);
+                        }).catch(function(err) {
+                            ui.hideIndicator('saving-cheburnet');
+                            ui.addNotification(null, E('p', {}, _('Ошибка связи с API: ') + err.message), 'error');
+                        });
                     });
                 });
             });
