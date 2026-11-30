@@ -25,6 +25,7 @@ import (
 
 const (
 	SingBoxBinPath   = "/usr/bin/sing-box"
+	PodkopEngineRepo = "podkop-net/podkop-engine"
 	maxDownloadBytes = 50 * 1024 * 1024 // 50 МБ лимит для защиты RAM /tmp
 )
 
@@ -228,6 +229,8 @@ type semVerParts struct {
 
 func parseSemVerExtended(v string) semVerParts {
 	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
+	// Нормализация тега podkop-engine: "1.14.4-pdk-r28" -> "1.14.4-r28"
+	v = strings.ReplaceAll(strings.ToLower(v), "-pdk-", "-")
 	res := semVerParts{}
 
 	var preStr string
@@ -322,6 +325,41 @@ func (m *Manager) CheckUpdates(ctx context.Context, autoUpdate bool) (*UpdateRep
 	return report, nil
 }
 
+func (m *Manager) isPodkopEngine(currentVer string) bool {
+	if strings.Contains(strings.ToLower(currentVer), "pdk") {
+		return true
+	}
+	if m.pkgManager == "apk" {
+		out, err := exec.Command("apk", "info", "-e", "podkop-engine", "podkop-engine-full").CombinedOutput()
+		return err == nil && len(strings.TrimSpace(string(out))) > 0
+	}
+	out, err := exec.Command("opkg", "status", "podkop-engine").CombinedOutput()
+	if err == nil && strings.Contains(string(out), "Status: install") {
+		return true
+	}
+	outFull, errFull := exec.Command("opkg", "status", "podkop-engine-full").CombinedOutput()
+	return errFull == nil && strings.Contains(string(outFull), "Status: install")
+}
+
+func (m *Manager) detectPodkopPkgVariant() string {
+	if m.pkgManager == "apk" {
+		if err := exec.Command("apk", "info", "-e", "podkop-engine-full").Run(); err == nil {
+			return "podkop-engine-full"
+		}
+		if err := exec.Command("apk", "info", "-e", "podkop-engine").Run(); err == nil {
+			return "podkop-engine"
+		}
+	} else {
+		if out, err := exec.Command("opkg", "status", "podkop-engine-full").CombinedOutput(); err == nil && strings.Contains(string(out), "Status: install") {
+			return "podkop-engine-full"
+		}
+		if out, err := exec.Command("opkg", "status", "podkop-engine").CombinedOutput(); err == nil && strings.Contains(string(out), "Status: install") {
+			return "podkop-engine"
+		}
+	}
+	return "podkop-engine-full"
+}
+
 func (m *Manager) checkSingBoxPkgStatus(ctx context.Context) ComponentStatus {
 	st := ComponentStatus{}
 
@@ -349,6 +387,18 @@ func (m *Manager) checkSingBoxPkgStatus(ctx context.Context) ComponentStatus {
 		}
 	} else {
 		st.Current = "unknown"
+	}
+
+	if m.isPodkopEngine(st.Current) {
+		latestTag, _, _, err := m.fetchPodkopEngineRelease(ctx)
+		if err == nil && latestTag != "" {
+			st.Latest = latestTag
+			st.HasUpdate = isNewerVersion(latestTag, st.Current)
+		}
+		if st.Latest == "" {
+			st.Latest = st.Current
+		}
+		return st
 	}
 
 	if m.pkgManager == "apk" {
@@ -394,6 +444,126 @@ func (m *Manager) checkSingBoxPkgStatus(ctx context.Context) ComponentStatus {
 	return st
 }
 
+func (m *Manager) fetchPodkopEngineRelease(ctx context.Context) (tag string, pkgAsset releaseAsset, checksumsURL string, err error) {
+	url := fmt.Sprintf("https://api.github.com/repos/%s/releases?per_page=15", PodkopEngineRepo)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return "", releaseAsset{}, "", fmt.Errorf("create podkop-engine release request: %w", err)
+	}
+	req.Header.Set("User-Agent", "CheburNet-Updater")
+
+	resp, err := m.httpClient.Do(req)
+	if err != nil {
+		return "", releaseAsset{}, "", fmt.Errorf("podkop-engine github api failed: %w", err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return "", releaseAsset{}, "", fmt.Errorf("podkop-engine github api status %d: %s", resp.StatusCode, strings.TrimSpace(string(errBody)))
+	}
+
+	var releases []githubReleaseItem
+	if err := json.NewDecoder(resp.Body).Decode(&releases); err != nil {
+		return "", releaseAsset{}, "", fmt.Errorf("decode podkop-engine releases: %w", err)
+	}
+
+	var targetRelease *githubReleaseItem
+	for i := range releases {
+		rel := &releases[i]
+		if rel.Draft {
+			continue
+		}
+		if m.updateChannel == "release" && rel.Prerelease {
+			continue
+		}
+		if targetRelease == nil || isNewerVersion(rel.TagName, targetRelease.TagName) {
+			targetRelease = rel
+		}
+	}
+
+	if targetRelease == nil {
+		return "", releaseAsset{}, "", fmt.Errorf("подходящих релизов podkop-engine не найдено")
+	}
+
+	tag = strings.TrimPrefix(targetRelease.TagName, "v")
+	targetExt := ".ipk"
+	if m.pkgManager == "apk" {
+		targetExt = ".apk"
+	}
+
+	variant := m.detectPodkopPkgVariant()
+	targetArchLower := strings.ToLower(m.targetArch)
+
+	var fallbackAsset releaseAsset
+	for _, a := range targetRelease.Assets {
+		nameLower := strings.ToLower(a.Name)
+		if strings.Contains(nameLower, "sha256") || strings.Contains(nameLower, "checksum") {
+			checksumsURL = a.BrowserDownloadURL
+		}
+		if !strings.HasSuffix(nameLower, targetExt) || !strings.Contains(nameLower, targetArchLower) {
+			continue
+		}
+		if strings.HasPrefix(nameLower, variant+"_") {
+			pkgAsset = releaseAsset{Name: a.Name, URL: a.BrowserDownloadURL}
+		} else if fallbackAsset.URL == "" {
+			fallbackAsset = releaseAsset{Name: a.Name, URL: a.BrowserDownloadURL}
+		}
+	}
+
+	if pkgAsset.URL == "" {
+		pkgAsset = fallbackAsset
+	}
+
+	return tag, pkgAsset, checksumsURL, nil
+}
+
+func (m *Manager) upgradePodkopEngine(ctx context.Context) error {
+	const minTmpSpace = 20 * 1024 * 1024
+	if err := ensureSpace("/tmp", minTmpSpace, "загрузки podkop-engine в /tmp"); err != nil {
+		return err
+	}
+
+	tag, pkgAsset, checksumsURL, err := m.fetchPodkopEngineRelease(ctx)
+	if err != nil {
+		return fmt.Errorf("сбой поиска релиза podkop-engine: %w", err)
+	}
+	if pkgAsset.URL == "" {
+		return fmt.Errorf("в релизе %s не найден пакет podkop-engine (%s) для архитектуры %s", tag, m.pkgManager, m.targetArch)
+	}
+
+	log.Printf("[INFO] Загрузка ядра podkop-engine %s: %s", tag, pkgAsset.URL)
+	tmpFile := filepath.Join("/tmp", pkgAsset.Name)
+	defer os.Remove(tmpFile)
+
+	if err := m.downloadFile(ctx, pkgAsset.URL, tmpFile); err != nil {
+		return fmt.Errorf("ошибка скачивания podkop-engine: %w", err)
+	}
+
+	if checksumsURL != "" {
+		if expectedHash, err := m.fetchExpectedSHA256(ctx, checksumsURL, pkgAsset.Name); err == nil {
+			if err := m.verifyFileSHA256(tmpFile, expectedHash); err != nil {
+				return fmt.Errorf("ошибка проверки SHA256 podkop-engine: %w", err)
+			}
+		}
+	}
+
+	var cmd *exec.Cmd
+	if m.pkgManager == "apk" {
+		cmd = exec.CommandContext(ctx, "apk", "add", "--allow-untrusted", "--force-overwrite", tmpFile)
+	} else {
+		cmd = exec.CommandContext(ctx, "opkg", "--tmp-dir", "/tmp", "install", "--force-reinstall", tmpFile)
+	}
+
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return fmt.Errorf("установка podkop-engine через %s завершилась сбоем: %s", m.pkgManager, strings.TrimSpace(string(out)))
+	}
+
+	log.Printf("[INFO] Ядро podkop-engine успешно обновлено до %s", tag)
+	return nil
+}
+
 func (m *Manager) UpgradeSingBoxCore(ctx context.Context) error {
 	const minRequiredOverlayBytes = 45 * 1024 * 1024
 	destCheck := "/overlay"
@@ -402,6 +572,11 @@ func (m *Manager) UpgradeSingBoxCore(ctx context.Context) error {
 	}
 	if err := ensureSpace(destCheck, minRequiredOverlayBytes, "установки sing-box в системный раздел"); err != nil {
 		return fmt.Errorf("отмена обновления sing-box: %w", err)
+	}
+
+	st := m.checkSingBoxPkgStatus(ctx)
+	if m.isPodkopEngine(st.Current) {
+		return m.upgradePodkopEngine(ctx)
 	}
 
 	log.Printf("[INFO] Обновление sing-box с помощью пакетного менеджера %s...", m.pkgManager)
@@ -772,7 +947,7 @@ func (m *Manager) PerformUpgrade(ctx context.Context, target string) error {
 	}
 }
 
-func (m *Manager) StartAutoUpdateLoop(ctx context.Context, isAutoUpdateEnabled func() bool, onUpdateSuccess func()) {
+func (m *Manager) StartAutoUpdateLoop(ctx context.Context, isAutoUpdateEnabled func() bool, onUpdateSuccess func(upgradedTarget string)) {
 	initialDelay := 5 * time.Minute
 	checkInterval := 6 * time.Hour
 
@@ -816,9 +991,14 @@ func (m *Manager) StartAutoUpdateLoop(ctx context.Context, isAutoUpdateEnabled f
 				return
 			}
 
+			target := "sing-box"
+			if report.CheburNet.HasUpdate {
+				target = "cheburnet"
+			}
+
 			log.Println("[updater] Автообновление успешно завершено.")
 			if onUpdateSuccess != nil {
-				onUpdateSuccess()
+				onUpdateSuccess(target)
 			}
 		}
 

@@ -843,7 +843,14 @@ func runDaemon() {
 			cfg := app.state.Get()
 			return cfg.AutoUpdate
 		},
-		func() {
+		func(upgradedTarget string) {
+			if upgradedTarget == "sing-box" {
+				log.Println("[INFO] Restarting sing-box engine after core auto-upgrade...")
+				if err := app.restartActiveEngine(daemonCtx); err != nil {
+					log.Printf("[ERROR] Failed to restart sing-box after auto-upgrade: %v", err)
+				}
+				return
+			}
 			log.Println("[INFO] Restarting daemon via procd ubus after auto-upgrade...")
 			_ = service.RestartAsync()
 		},

@@ -564,7 +564,21 @@ func (s *Server) handlePerformUpdate(c *fiber.Ctx) error {
 			return
 		}
 
-		if body.Target == "cheburnet" || body.Target == "all" {
+		switch body.Target {
+		case "sing-box", "cores":
+			log.Println("[INFO] Sing-box core upgraded. Restarting active engine process...")
+			eng := s.getEngine()
+			if eng != nil {
+				_ = eng.Stop()
+				time.Sleep(100 * time.Millisecond)
+				if err := eng.Start(context.Background(), TargetConfigPath); err != nil {
+					log.Printf("[ERROR] Failed to start upgraded sing-box core: %v", err)
+				} else {
+					log.Println("[INFO] Upgraded sing-box core started successfully.")
+				}
+			}
+
+		case "cheburnet", "all":
 			log.Println("[INFO] Package upgrade completed. Restarting service via init script...")
 			time.Sleep(1 * time.Second)
 			restartCtx, restartCancel := context.WithTimeout(context.Background(), 10*time.Second)
