@@ -2,6 +2,7 @@ package uri
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -30,6 +31,52 @@ func extractSNI(q url.Values) string {
 		}
 	}
 	return ""
+}
+
+func applyXHTTPQueryParams(node *config.GenericNode, q url.Values) {
+	node.Network = "xhttp"
+	if node.Path == "" {
+		node.Path = "/"
+	}
+
+	mode := strings.ToLower(strings.TrimSpace(q.Get("mode")))
+	if mode == "" {
+		mode = "auto"
+	}
+	node.XHTTPMode = mode
+
+	padding := strings.TrimSpace(q.Get("x_padding_bytes"))
+	if padding == "" {
+		padding = strings.TrimSpace(q.Get("xPaddingBytes"))
+	}
+
+	noGRPC := strings.TrimSpace(q.Get("no_grpc_header"))
+	if noGRPC == "" {
+		noGRPC = strings.TrimSpace(q.Get("noGRPCHeader"))
+	}
+	node.XHTTPNoGRPC = (noGRPC == "1" || strings.EqualFold(noGRPC, "true"))
+
+	if rawExtra := strings.TrimSpace(q.Get("extra")); rawExtra != "" {
+		var extraMap map[string]interface{}
+		if err := json.Unmarshal([]byte(rawExtra), &extraMap); err == nil {
+			if padding == "" {
+				if p, ok := extraMap["xPaddingBytes"].(string); ok && strings.TrimSpace(p) != "" {
+					padding = strings.TrimSpace(p)
+				}
+			}
+			if v, ok := extraMap["noGRPCHeader"].(bool); ok && v {
+				node.XHTTPNoGRPC = true
+			}
+			if v, ok := extraMap["noSSEHeader"].(bool); ok && v {
+				node.XHTTPNoGRPC = true
+			}
+		}
+	}
+
+	if padding == "" {
+		padding = "100-1000"
+	}
+	node.XHTTPPadding = padding
 }
 
 func ParseNodeURI(rawURI string, autoHWID bool, customHWID string) (*config.GenericNode, error) {
@@ -85,6 +132,9 @@ func ParseNodeURI(rawURI string, autoHWID bool, customHWID string) (*config.Gene
 		if u.User != nil {
 			node.UUID = u.User.Username()
 		}
+		if enc := strings.TrimSpace(q.Get("encryption")); enc != "" && !strings.EqualFold(enc, "none") {
+			node.Password = enc
+		}
 		node.Flow = q.Get("flow")
 		node.Network = q.Get("type")
 		if node.Network == "" {
@@ -110,28 +160,7 @@ func ParseNodeURI(rawURI string, autoHWID bool, customHWID string) (*config.Gene
 		// Парсинг XHTTP транспорта
 		netType := strings.ToLower(strings.TrimSpace(node.Network))
 		if netType == "xhttp" || netType == "splithttp" {
-			node.Network = "xhttp"
-			if node.Path == "" {
-				node.Path = "/"
-			}
-			mode := strings.ToLower(strings.TrimSpace(q.Get("mode")))
-			if mode == "" {
-				mode = "auto"
-			}
-			node.XHTTPMode = mode
-
-			padding := q.Get("x_padding_bytes")
-			if padding == "" {
-				padding = q.Get("xPaddingBytes")
-			}
-			if padding == "" {
-				padding = "100-1000"
-			}
-			node.XHTTPPadding = padding
-
-			noGRPC := q.Get("no_grpc_header")
-			node.XHTTPNoGRPC = (noGRPC == "1" || strings.EqualFold(noGRPC, "true"))
-
+			applyXHTTPQueryParams(node, q)
 			// Несовместимость протокола: XTLS-Vision запрещен с XHTTP
 			node.Flow = ""
 		}
@@ -179,27 +208,7 @@ func ParseNodeURI(rawURI string, autoHWID bool, customHWID string) (*config.Gene
 
 		netType := strings.ToLower(strings.TrimSpace(node.Network))
 		if netType == "xhttp" || netType == "splithttp" {
-			node.Network = "xhttp"
-			if node.Path == "" {
-				node.Path = "/"
-			}
-			mode := strings.ToLower(strings.TrimSpace(q.Get("mode")))
-			if mode == "" {
-				mode = "auto"
-			}
-			node.XHTTPMode = mode
-
-			padding := q.Get("x_padding_bytes")
-			if padding == "" {
-				padding = q.Get("xPaddingBytes")
-			}
-			if padding == "" {
-				padding = "100-1000"
-			}
-			node.XHTTPPadding = padding
-
-			noGRPC := q.Get("no_grpc_header")
-			node.XHTTPNoGRPC = (noGRPC == "1" || strings.EqualFold(noGRPC, "true"))
+			applyXHTTPQueryParams(node, q)
 		}
 
 	case "socks", "socks5", "socks5h", "socks4", "socks4a":

@@ -555,6 +555,9 @@ func parseXrayJSON(data []byte, targetHWID string, compiled []*regexp.Regexp, fi
 								if id, ok := u["id"].(string); ok {
 									node.UUID = id
 								}
+								if enc, ok := u["encryption"].(string); ok && enc != "" && !strings.EqualFold(enc, "none") {
+									node.Password = enc
+								}
 								if flow, ok := u["flow"].(string); ok {
 									node.Flow = flow
 								}

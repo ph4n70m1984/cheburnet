@@ -47,6 +47,17 @@ func (b *BuilderV14) supportsVLESSEncryption() bool {
 	return SupportsVLESSEncryption(b.binPath)
 }
 
+func normalizeSingboxVLESSFlow(raw string) string {
+	flow := strings.TrimSpace(raw)
+	if flow == "" {
+		return ""
+	}
+	if strings.EqualFold(flow, "xtls-rprx-vision-udp443") || strings.EqualFold(flow, "xtls-rprx-vision") {
+		return "xtls-rprx-vision"
+	}
+	return ""
+}
+
 func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 	clashController := "0.0.0.0:9090"
 
@@ -887,15 +898,15 @@ func (b *BuilderV14) buildNodeOutbound(node *config.GenericNode, bindIface strin
 	case "vless", "vlite":
 		out["type"] = "vless"
 		out["uuid"] = strings.TrimSpace(node.UUID)
-		if node.Flow != "" {
-			out["flow"] = strings.TrimSpace(node.Flow)
+		if flow := normalizeSingboxVLESSFlow(node.Flow); flow != "" {
+			out["flow"] = flow
 		}
 
 		encCandidate := strings.TrimSpace(node.Password)
 		if encCandidate == "" {
 			encCandidate = strings.TrimSpace(node.UUID)
 		}
-		if b.supportsVLESSEncryption() && strings.HasPrefix(encCandidate, "mlkem768x25519plus.") {
+		if strings.HasPrefix(encCandidate, "mlkem768x25519plus.") {
 			out["encryption"] = encCandidate
 		}
 
