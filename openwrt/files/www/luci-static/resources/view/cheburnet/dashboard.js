@@ -427,9 +427,12 @@ return view.extend({
                     .then(function(r) { return r.ok ? r.json() : null; })
                     .then(function(rep) {
                         if (!rep) return;
-                        var stillHasUpdates = (rep.cheburnet && rep.cheburnet.has_update) || (rep.sing_box && rep.sing_box.has_update);
+                        var stillHasUpdates = !!(rep.cheburnet && rep.cheburnet.has_update) || !!(rep.sing_box && rep.sing_box.installed && rep.sing_box.has_update);
                         if (!stillHasUpdates || attempts >= maxAttempts) {
                             clearInterval(pollTimer);
+                            if (telemetryModule && typeof telemetryModule.showUpdateNotification === 'function') {
+                                telemetryModule.showUpdateNotification(rep);
+                            }
                             if (telemetryModule && typeof telemetryModule.renderUpdateReport === 'function') {
                                 telemetryModule.renderUpdateReport(rep);
                             }

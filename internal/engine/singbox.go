@@ -21,7 +21,10 @@ import (
 	"cheburnet/internal/engine/singbox"
 )
 
-const SingBoxPIDFile = "/var/run/cheburnet_singbox.pid"
+const (
+	SingBoxPIDFile = "/var/run/cheburnet_singbox.pid"
+	SingBoxBinPath = "/usr/bin/sing-box"
+)
 
 var ErrEngineBusy = errors.New("engine start/stop lifecycle transition already in progress")
 
@@ -35,9 +38,7 @@ type HotReloader interface {
 }
 
 type SingBoxEngine struct {
-	builder12       ConfigBuilder
-	builder13       ConfigBuilder
-	builder14       ConfigBuilder
+	builder         ConfigBuilder
 	cmd             *exec.Cmd
 	cfg             *config.CheburConfig
 	logBuf          *RingLogBuffer
@@ -48,10 +49,8 @@ type SingBoxEngine struct {
 
 func NewSingBoxEngine() *SingBoxEngine {
 	return &SingBoxEngine{
-		builder12: singbox.NewBuilder(),
-		builder13: singbox.NewBuilderV13(),
-		builder14: singbox.NewBuilderV14(),
-		logBuf:    NewRingLogBuffer(64 * 1024),
+		builder: singbox.NewBuilderV14WithBin(SingBoxBinPath),
+		logBuf:  NewRingLogBuffer(64 * 1024),
 		client: &http.Client{
 			Transport: &http.Transport{
 				MaxIdleConns:      5,
@@ -64,7 +63,7 @@ func NewSingBoxEngine() *SingBoxEngine {
 }
 
 func (s *SingBoxEngine) Name() string {
-	return "sing-box"
+	return "podkop-engine"
 }
 
 func (s *SingBoxEngine) EnsureAssets(ctx context.Context) error {
@@ -76,31 +75,20 @@ func (s *SingBoxEngine) BuildConfig(cfg *config.CheburConfig, targetPath string)
 	s.cfg = cfg
 	s.mu.Unlock()
 
-	ver := singbox.DetectVersion("/usr/bin/sing-box")
-	switch ver.Minor {
-	case 12:
-		return s.builder12.Build(cfg, targetPath)
-	case 13:
-		return s.builder13.Build(cfg, targetPath)
-	default:
-		if ver.Minor >= 14 {
-			return s.builder14.Build(cfg, targetPath)
-		}
-		return s.builder12.Build(cfg, targetPath)
-	}
+	return s.builder.Build(cfg, targetPath)
 }
 
 func (s *SingBoxEngine) ValidateConfig(ctx context.Context, configPath string) error {
 	checkCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
 	defer cancel()
 
-	cmd := exec.CommandContext(checkCtx, "sing-box", "check", "-c", configPath)
+	cmd := exec.CommandContext(checkCtx, SingBoxBinPath, "check", "-c", configPath)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		if checkCtx.Err() == context.DeadlineExceeded {
-			return fmt.Errorf("sing-box check timed out: configuration validation hung")
+			return fmt.Errorf("podkop-engine check timed out: configuration validation hung")
 		}
-		return fmt.Errorf("sing-box check failed: %w (output: %s)", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("podkop-engine check failed: %w (output: %s)", err, strings.TrimSpace(string(out)))
 	}
 	return nil
 }
@@ -126,8 +114,8 @@ func (s *SingBoxEngine) isRunningLocked() (int, bool) {
 	return 0, false
 }
 
-// AdoptOrStart проверяет, запущен ли уже sing-box с нужным конфигом (например, после seamless self-exec демона).
-// Если процесс жив, демон продолжает работу с ним без обрыва соединений; иначе запускает новый процесс.
+// AdoptOrStart подхватывает запущенный процесс podkop-engine после seamless self-exec демона
+// без разрыва соединений; если процесс не запущен — стартует новый.
 func (s *SingBoxEngine) AdoptOrStart(ctx context.Context, configPath string) error {
 	s.mu.Lock()
 	if pid, alive := s.isRunningLocked(); alive {
@@ -135,7 +123,7 @@ func (s *SingBoxEngine) AdoptOrStart(ctx context.Context, configPath string) err
 			cmdline := string(cmdBytes)
 			if strings.Contains(cmdline, "sing-box") && strings.Contains(cmdline, configPath) {
 				s.mu.Unlock()
-				log.Printf("[sing-box] Adopted existing sing-box process (pid=%d) without traffic interruption", pid)
+				log.Printf("[podkop-engine] Adopted existing process (pid=%d) without traffic interruption", pid)
 				return nil
 			}
 		}
@@ -145,18 +133,17 @@ func (s *SingBoxEngine) AdoptOrStart(ctx context.Context, configPath string) err
 	return s.Start(ctx, configPath)
 }
 
-// RestartProcess валидирует конфигурацию новым бинарником и перезапускает только процесс sing-box.
+// RestartProcess валидирует конфигурацию новым бинарником и перезапускает только процесс ядра.
 func (s *SingBoxEngine) RestartProcess(ctx context.Context, configPath string) error {
 	if err := s.ValidateConfig(ctx, configPath); err != nil {
-		return fmt.Errorf("upgraded sing-box binary failed config validation: %w", err)
+		return fmt.Errorf("upgraded podkop-engine binary failed config validation: %w", err)
 	}
 	_ = s.Stop()
 	time.Sleep(100 * time.Millisecond)
 	return s.Start(context.Background(), configPath)
 }
 
-// Reload применяет обновлённый файл конфигурации без остановки процесса sing-box:
-// сначала через Clash API PUT /configs?force=true, при его недоступности — через SIGHUP.
+// Reload применяет обновлённый файл конфигурации без остановки процесса через Clash API или SIGHUP.
 func (s *SingBoxEngine) Reload(ctx context.Context, configPath string) error {
 	s.mu.Lock()
 	if s.isTransitioning {
@@ -171,10 +158,9 @@ func (s *SingBoxEngine) Reload(ctx context.Context, configPath string) error {
 	s.mu.Unlock()
 
 	if !alive {
-		return fmt.Errorf("sing-box process is not running")
+		return fmt.Errorf("podkop-engine process is not running")
 	}
 
-	// 1. Основной способ для sing-box 1.12+: горячая перезагрузка через Clash API
 	payload, err := json.Marshal(map[string]string{
 		"path": configPath,
 	})
@@ -195,21 +181,20 @@ func (s *SingBoxEngine) Reload(ctx context.Context, configPath string) error {
 				_ = resp.Body.Close()
 
 				if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK {
-					log.Printf("[sing-box] Hot-reloaded config via Clash API (pid=%d, path=%s)", pid, configPath)
+					log.Printf("[podkop-engine] Hot-reloaded config via Clash API (pid=%d, path=%s)", pid, configPath)
 					return nil
 				}
-				log.Printf("[sing-box] Clash API reload returned status %d (%s), trying SIGHUP...",
+				log.Printf("[podkop-engine] Clash API reload returned status %d (%s), trying SIGHUP...",
 					resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
 			}
 		}
 	}
 
-	// 2. Резервный способ: сигнал SIGHUP живому процессу sing-box
 	if sigErr := syscall.Kill(pid, syscall.SIGHUP); sigErr != nil {
 		return fmt.Errorf("SIGHUP reload failed for pid %d: %w", pid, sigErr)
 	}
 
-	log.Printf("[sing-box] Sent SIGHUP hot-reload signal to pid %d", pid)
+	log.Printf("[podkop-engine] Sent SIGHUP hot-reload signal to pid %d", pid)
 	return nil
 }
 
@@ -276,15 +261,15 @@ func (s *SingBoxEngine) Start(ctx context.Context, configPath string) error {
 	s.mu.Unlock()
 
 	if err := s.EnsureAssets(ctx); err != nil {
-		return fmt.Errorf("sing-box assets check failed: %w", err)
+		return fmt.Errorf("podkop-engine assets check failed: %w", err)
 	}
 
-	newCmd := NewIsolatedCmd(ctx, "sing-box", "run", "-c", configPath)
+	newCmd := NewIsolatedCmd(ctx, SingBoxBinPath, "run", "-c", configPath)
 	newCmd.Stdout = s.logBuf
 	newCmd.Stderr = s.logBuf
 
 	if err := newCmd.Start(); err != nil {
-		return fmt.Errorf("failed to start sing-box: %w", err)
+		return fmt.Errorf("failed to start podkop-engine: %w", err)
 	}
 
 	s.mu.Lock()
@@ -314,7 +299,6 @@ func (s *SingBoxEngine) stopLocked() error {
 		return TerminateCmd(stopCtx, targetCmd)
 	}
 
-	// Если процесс был унаследован после self-exec (s.cmd == nil), останавливаем его по PID-файлу
 	if data, err := os.ReadFile(SingBoxPIDFile); err == nil {
 		if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil && pid > 1 {
 			killPIDSafely(pid, "/tmp/run/cheburnet/sing-box.json")

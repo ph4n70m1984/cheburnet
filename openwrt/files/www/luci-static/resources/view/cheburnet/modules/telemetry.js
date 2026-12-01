@@ -51,8 +51,8 @@ return baseclass.extend({
         html += this.formatComponentStatus('Sing-box', r.sing_box);
         html += '</ul>';
 
-        var hasAppUpdate = r.cheburnet && r.cheburnet.has_update;
-        var hasSbUpdate = r.sing_box && r.sing_box.installed && r.sing_box.has_update;
+        var hasAppUpdate = !!(r.cheburnet && r.cheburnet.has_update);
+        var hasSbUpdate = !!(r.sing_box && r.sing_box.installed && r.sing_box.has_update);
 
         if (!hasAppUpdate && !hasSbUpdate) {
             html += '<div style="margin-top:8px; color:var(--cb-ok-text); font-size:12px;">✔ ' + _('Все компоненты обновлены до актуальных версий.') + '</div>';
@@ -65,7 +65,15 @@ return baseclass.extend({
     },
 
     showUpdateNotification: function(data) {
-        if (!data) return;
+        var banner = document.getElementById('update-notification-banner');
+        var txt = document.getElementById('update-banner-text');
+        if (!banner || !txt) return;
+
+        if (!data) {
+            banner.style.display = 'none';
+            return;
+        }
+
         var alerts = [];
         if (data.cheburnet && data.cheburnet.has_update) {
             alerts.push('Chebur.NET: ' + data.cheburnet.current + ' → ' + data.cheburnet.latest);
@@ -73,17 +81,54 @@ return baseclass.extend({
         if (data.sing_box && data.sing_box.installed && data.sing_box.has_update) {
             alerts.push('Sing-box: ' + data.sing_box.current + ' → ' + data.sing_box.latest);
         }
+
         if (alerts.length > 0) {
-            var banner = document.getElementById('update-notification-banner');
-            var txt = document.getElementById('update-banner-text');
-            if (banner && txt) {
-                txt.textContent = _('Доступны обновления компонентов: ') + alerts.join(' | ');
-                banner.style.display = 'flex';
-                banner.style.background = 'var(--cb-warn-bg)';
-                banner.style.border = '1px solid var(--cb-warn-border)';
-                banner.style.color = 'var(--cb-warn-text)';
-            }
+            txt.textContent = _('Доступны обновления компонентов: ') + alerts.join(' | ');
+            banner.style.display = 'flex';
+            banner.style.background = 'var(--cb-warn-bg)';
+            banner.style.border = '1px solid var(--cb-warn-border)';
+            banner.style.color = 'var(--cb-warn-text)';
+        } else {
+            txt.textContent = '';
+            banner.style.display = 'none';
         }
+    },
+
+    refreshStatus: function() {
+        var host = window.location.hostname;
+        var apiToken = uci.get('cheburnet', 'main', 'api_token') || '';
+        var headers = {};
+        if (apiToken) {
+            headers['X-API-Token'] = apiToken;
+        }
+
+        fetch('http://' + host + ':8088/api/v1/status')
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .then(function(data) {
+                if (!data) return;
+                var statusEl = document.getElementById('daemon-status');
+                if (statusEl) {
+                    statusEl.textContent = '● ' + _('Онлайн');
+                    statusEl.style.color = 'var(--cb-ok-text)';
+                }
+                var countEl = document.getElementById('total-nodes');
+                if (countEl) {
+                    if (data.total_nodes !== undefined) countEl.textContent = data.total_nodes;
+                    else if (data.nodes_count !== undefined) countEl.textContent = data.nodes_count;
+                }
+                var ipEl = document.getElementById('outbound-ip');
+                if (ipEl && data.outbound_ip) ipEl.textContent = data.outbound_ip;
+            })
+            .catch(function() {});
+
+        fetch('http://' + host + ':8088/api/v1/updates/check', { headers: headers })
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .then(function(rep) {
+                if (!rep) return;
+                this.showUpdateNotification(rep);
+                this.renderUpdateReport(rep);
+            }.bind(this))
+            .catch(function() {});
     },
 
     createTelemetrySection: function(nodesModule) {

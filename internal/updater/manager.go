@@ -229,7 +229,6 @@ type semVerParts struct {
 
 func parseSemVerExtended(v string) semVerParts {
 	v = strings.TrimPrefix(strings.TrimSpace(v), "v")
-	// Нормализация тега podkop-engine: "1.14.4-pdk-r28" -> "1.14.4-r28"
 	v = strings.ReplaceAll(strings.ToLower(v), "-pdk-", "-")
 	res := semVerParts{}
 
@@ -300,7 +299,7 @@ func (m *Manager) CheckUpdates(ctx context.Context, autoUpdate bool) (*UpdateRep
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	sbStatus := m.checkSingBoxPkgStatus(ctx)
+	sbStatus := m.checkPodkopEngineStatus(ctx)
 
 	chStatus := ComponentStatus{
 		Current:   strings.TrimPrefix(m.currentVer, "v"),
@@ -325,22 +324,6 @@ func (m *Manager) CheckUpdates(ctx context.Context, autoUpdate bool) (*UpdateRep
 	return report, nil
 }
 
-func (m *Manager) isPodkopEngine(currentVer string) bool {
-	if strings.Contains(strings.ToLower(currentVer), "pdk") {
-		return true
-	}
-	if m.pkgManager == "apk" {
-		out, err := exec.Command("apk", "info", "-e", "podkop-engine", "podkop-engine-full").CombinedOutput()
-		return err == nil && len(strings.TrimSpace(string(out))) > 0
-	}
-	out, err := exec.Command("opkg", "status", "podkop-engine").CombinedOutput()
-	if err == nil && strings.Contains(string(out), "Status: install") {
-		return true
-	}
-	outFull, errFull := exec.Command("opkg", "status", "podkop-engine-full").CombinedOutput()
-	return errFull == nil && strings.Contains(string(outFull), "Status: install")
-}
-
 func (m *Manager) detectPodkopPkgVariant() string {
 	if m.pkgManager == "apk" {
 		if err := exec.Command("apk", "info", "-e", "podkop-engine-full").Run(); err == nil {
@@ -360,23 +343,18 @@ func (m *Manager) detectPodkopPkgVariant() string {
 	return "podkop-engine-full"
 }
 
-func (m *Manager) checkSingBoxPkgStatus(ctx context.Context) ComponentStatus {
+func (m *Manager) checkPodkopEngineStatus(ctx context.Context) ComponentStatus {
 	st := ComponentStatus{}
 
-	binPath := SingBoxBinPath
-	if _, err := os.Stat(binPath); os.IsNotExist(err) {
-		if lp, err := exec.LookPath("sing-box"); err == nil {
-			binPath = lp
-		} else {
-			st.Installed = false
-			st.HasUpdate = true
-			return st
-		}
+	if _, err := os.Stat(SingBoxBinPath); os.IsNotExist(err) {
+		st.Installed = false
+		st.HasUpdate = true
+		return st
 	}
 
 	st.Installed = true
 
-	out, err := exec.CommandContext(ctx, binPath, "version").CombinedOutput()
+	out, err := exec.CommandContext(ctx, SingBoxBinPath, "version").CombinedOutput()
 	if err == nil && len(out) > 0 {
 		re := regexp.MustCompile(`version\s+([^\s\n]+)`)
 		matches := re.FindStringSubmatch(string(out))
@@ -389,54 +367,11 @@ func (m *Manager) checkSingBoxPkgStatus(ctx context.Context) ComponentStatus {
 		st.Current = "unknown"
 	}
 
-	if m.isPodkopEngine(st.Current) {
-		latestTag, _, _, err := m.fetchPodkopEngineRelease(ctx)
-		if err == nil && latestTag != "" {
-			st.Latest = latestTag
-			st.HasUpdate = isNewerVersion(latestTag, st.Current)
-		}
-		if st.Latest == "" {
-			st.Latest = st.Current
-		}
-		return st
+	latestTag, _, _, err := m.fetchPodkopEngineRelease(ctx)
+	if err == nil && latestTag != "" {
+		st.Latest = latestTag
+		st.HasUpdate = isNewerVersion(latestTag, st.Current)
 	}
-
-	if m.pkgManager == "apk" {
-		cmd := exec.CommandContext(ctx, "apk", "version", "sing-box")
-		vOut, vErr := cmd.CombinedOutput()
-		if vErr == nil {
-			lines := strings.Split(strings.TrimSpace(string(vOut)), "\n")
-			for _, line := range lines {
-				if strings.HasPrefix(line, "sing-box") {
-					if strings.Contains(line, "<") {
-						st.HasUpdate = true
-					}
-					fields := strings.Fields(line)
-					if len(fields) >= 3 {
-						st.Latest = fields[2]
-					}
-					break
-				}
-			}
-		}
-	} else {
-		cmd := exec.CommandContext(ctx, "opkg", "list-upgradable")
-		uOut, uErr := cmd.CombinedOutput()
-		if uErr == nil && strings.Contains(string(uOut), "sing-box") {
-			lines := strings.Split(strings.TrimSpace(string(uOut)), "\n")
-			for _, line := range lines {
-				if strings.HasPrefix(line, "sing-box -") {
-					parts := strings.Split(line, " - ")
-					if len(parts) >= 3 {
-						st.Latest = parts[2]
-						st.HasUpdate = isNewerVersion(st.Latest, st.Current)
-					}
-					break
-				}
-			}
-		}
-	}
-
 	if st.Latest == "" {
 		st.Latest = st.Current
 	}
@@ -518,10 +453,19 @@ func (m *Manager) fetchPodkopEngineRelease(ctx context.Context) (tag string, pkg
 	return tag, pkgAsset, checksumsURL, nil
 }
 
-func (m *Manager) upgradePodkopEngine(ctx context.Context) error {
+func (m *Manager) UpgradePodkopEngine(ctx context.Context) error {
 	const minTmpSpace = 20 * 1024 * 1024
 	if err := ensureSpace("/tmp", minTmpSpace, "загрузки podkop-engine в /tmp"); err != nil {
 		return err
+	}
+
+	const minRequiredOverlayBytes = 40 * 1024 * 1024
+	destCheck := "/overlay"
+	if _, err := os.Stat(destCheck); err != nil {
+		destCheck = "/"
+	}
+	if err := ensureSpace(destCheck, minRequiredOverlayBytes, "установки podkop-engine в системный раздел"); err != nil {
+		return fmt.Errorf("отмена обновления podkop-engine: %w", err)
 	}
 
 	tag, pkgAsset, checksumsURL, err := m.fetchPodkopEngineRelease(ctx)
@@ -564,43 +508,8 @@ func (m *Manager) upgradePodkopEngine(ctx context.Context) error {
 	return nil
 }
 
-func (m *Manager) UpgradeSingBoxCore(ctx context.Context) error {
-	const minRequiredOverlayBytes = 45 * 1024 * 1024
-	destCheck := "/overlay"
-	if _, err := os.Stat(destCheck); err != nil {
-		destCheck = "/"
-	}
-	if err := ensureSpace(destCheck, minRequiredOverlayBytes, "установки sing-box в системный раздел"); err != nil {
-		return fmt.Errorf("отмена обновления sing-box: %w", err)
-	}
-
-	st := m.checkSingBoxPkgStatus(ctx)
-	if m.isPodkopEngine(st.Current) {
-		return m.upgradePodkopEngine(ctx)
-	}
-
-	log.Printf("[INFO] Обновление sing-box с помощью пакетного менеджера %s...", m.pkgManager)
-
-	var cmd *exec.Cmd
-	if m.pkgManager == "apk" {
-		_ = exec.CommandContext(ctx, "apk", "update").Run()
-		cmd = exec.CommandContext(ctx, "apk", "add", "--upgrade", "sing-box")
-	} else {
-		_ = exec.CommandContext(ctx, "opkg", "update").Run()
-		cmd = exec.CommandContext(ctx, "opkg", "install", "--force-reinstall", "sing-box")
-	}
-
-	out, err := cmd.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("ошибка обновления sing-box через %s: %w (вывод: %s)", m.pkgManager, err, strings.TrimSpace(string(out)))
-	}
-
-	log.Printf("[INFO] sing-box успешно обновлен через %s", m.pkgManager)
-	return nil
-}
-
 func (m *Manager) UpgradeCores(ctx context.Context, pkgs ...string) error {
-	return m.UpgradeSingBoxCore(ctx)
+	return m.UpgradePodkopEngine(ctx)
 }
 
 func (m *Manager) fetchGitHubReleaseByChannel(ctx context.Context) (tag string, pkgAsset releaseAsset, checksumsURL string, err error) {
@@ -915,8 +824,8 @@ func (m *Manager) PerformUpgrade(ctx context.Context, target string) error {
 	}()
 
 	switch target {
-	case "sing-box", "cores":
-		return m.UpgradeSingBoxCore(ctx)
+	case "sing-box", "podkop-engine", "cores":
+		return m.UpgradePodkopEngine(ctx)
 	case "cheburnet":
 		return m.UpgradePackage(ctx)
 	case "all":
@@ -926,11 +835,11 @@ func (m *Manager) PerformUpgrade(ctx context.Context, target string) error {
 		}
 
 		if report.SingBox.HasUpdate {
-			if err := m.UpgradeSingBoxCore(ctx); err != nil {
-				return fmt.Errorf("ошибка обновления ядра sing-box: %w", err)
+			if err := m.UpgradePodkopEngine(ctx); err != nil {
+				return fmt.Errorf("ошибка обновления ядра podkop-engine: %w", err)
 			}
 		} else {
-			log.Printf("[INFO] sing-box уже актуален (%s), пропускаем", report.SingBox.Current)
+			log.Printf("[INFO] podkop-engine уже актуален (%s), пропускаем", report.SingBox.Current)
 		}
 
 		if report.CheburNet.HasUpdate {
@@ -980,7 +889,7 @@ func (m *Manager) StartAutoUpdateLoop(ctx context.Context, isAutoUpdateEnabled f
 				return
 			}
 
-			log.Printf("[updater] Найдено обновление (Канал: %s): CheburNet=%v, SingBox=%v",
+			log.Printf("[updater] Найдено обновление (Канал: %s): CheburNet=%v, PodkopEngine=%v",
 				m.updateChannel, report.CheburNet.HasUpdate, report.SingBox.HasUpdate)
 
 			upgCtx, upgCancel := context.WithTimeout(ctx, 5*time.Minute)
@@ -991,7 +900,7 @@ func (m *Manager) StartAutoUpdateLoop(ctx context.Context, isAutoUpdateEnabled f
 				return
 			}
 
-			target := "sing-box"
+			target := "podkop-engine"
 			if report.CheburNet.HasUpdate {
 				target = "cheburnet"
 			}

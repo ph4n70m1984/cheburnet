@@ -65,7 +65,6 @@ func NewServer(
 	subWorker *subscription.Worker,
 	upd *updater.Manager,
 	getEngine func() engine.Engine,
-	swapEngine func(name string) error,
 	rulesCron *network.RulesetCron,
 	diagEngine *diagnostics.DiagnosticsEngine,
 	onAction ActionCallback,
@@ -116,7 +115,6 @@ func (s *Server) authRequired() fiber.Handler {
 		cfg := s.state.Get()
 		expectedToken := strings.TrimSpace(cfg.APIToken)
 
-		// Если токен API не задан в конфигурации роутера, доступ открыт (без авторизации)
 		if expectedToken == "" {
 			return c.Next()
 		}
@@ -168,7 +166,6 @@ func (s *Server) setupRoutes() {
 
 	api := s.app.Group("/api/v1")
 
-	// Открытые эндпоинты статуса и мониторинга для LuCI
 	api.Get("/status", s.handleStatus)
 	api.Get("/nodes", s.handleGetNodes)
 	api.Get("/proxies/:name/delay", s.handleProxyDelay)
@@ -182,7 +179,6 @@ func (s *Server) setupRoutes() {
 		})
 	})
 
-	// Эндпоинты Dynamic Domain Learning
 	api.Get("/learning/candidates", func(c *fiber.Ctx) error {
 		if s.domainLearner != nil {
 			return c.JSON(s.domainLearner.GetCandidates())
@@ -245,12 +241,6 @@ func (s *Server) setupRoutes() {
 			}
 		}
 		return c.JSON(fiber.Map{"status": "ok"})
-	})
-
-	api.Post("/engine/switch", auth, func(c *fiber.Ctx) error {
-		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
-			"error": "engine switching is disabled: sing-box is the dedicated core",
-		})
 	})
 
 	api.Post("/reload", auth, s.handleReloadConfig)
@@ -353,7 +343,7 @@ func (s *Server) setupRoutes() {
 					}
 
 					switch tgt {
-					case "sing-box", "cores":
+					case "sing-box", "podkop-engine", "cores":
 						eng := s.getEngine()
 						if eng != nil {
 							_ = eng.Stop()

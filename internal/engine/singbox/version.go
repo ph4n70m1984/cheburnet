@@ -14,34 +14,23 @@ import (
 	"cheburnet/internal/config"
 )
 
-type VersionInfo struct {
-	Major int
-	Minor int
-	Patch int
-}
-
 type Capabilities struct {
-	BinaryPath         string
-	Major              int
-	Minor              int
-	Patch              int
-	IsLX               bool
-	IsExtended         bool
-	IsPodkop           bool
-	SupportX25519MLKEM bool
-	HasXHTTP           bool
-	HasAWG             bool
-	HasFallbacks       bool
-	HasVLESSEncrypt    bool
-	Tags               map[string]bool
-	Features           map[string]bool
+	BinaryPath      string
+	Major           int
+	Minor           int
+	Patch           int
+	HasXHTTP        bool
+	HasAWG          bool
+	HasFallbacks    bool
+	HasVLESSEncrypt bool
+	Tags            map[string]bool
+	Features        map[string]bool
 }
 
 var (
-	capsMu        sync.RWMutex
-	activeBinary  string
-	cachedCaps    = make(map[string]*Capabilities)
-	reExtendedVer = regexp.MustCompile(`-extended-(\d+)\.(\d+)(?:\.(\d+))?`)
+	capsMu       sync.RWMutex
+	activeBinary string
+	cachedCaps   = make(map[string]*Capabilities)
 )
 
 func SetBinaryPath(binPath string) {
@@ -69,14 +58,10 @@ func resolveSingBoxBin(binPath string) string {
 	}
 
 	candidates := []string{
-		"/usr/bin/podkop-engine",
-		"/usr/bin/sing-box-extended",
-		"/usr/bin/sing-box-lx",
 		"/usr/bin/sing-box",
-		"podkop-engine",
-		"sing-box-extended",
-		"sing-box-lx",
+		"/usr/bin/podkop-engine",
 		"sing-box",
+		"podkop-engine",
 	}
 
 	for _, candidate := range candidates {
@@ -88,46 +73,6 @@ func resolveSingBoxBin(binPath string) string {
 		}
 	}
 	return "/usr/bin/sing-box"
-}
-
-func ExtendedSupportsX25519MLKEM768(verStr string) bool {
-	clean := strings.TrimSpace(verStr)
-	if clean == "" {
-		return false
-	}
-
-	matches := reExtendedVer.FindStringSubmatch(clean)
-	if len(matches) < 3 {
-		return false
-	}
-
-	major, err := strconv.Atoi(matches[1])
-	if err != nil {
-		return false
-	}
-	minor, err := strconv.Atoi(matches[2])
-	if err != nil {
-		return false
-	}
-	patch := 0
-	if len(matches) > 3 && matches[3] != "" {
-		if p, err := strconv.Atoi(matches[3]); err == nil {
-			patch = p
-		}
-	}
-
-	if major > 2 {
-		return true
-	}
-	if major == 2 {
-		if minor > 7 {
-			return true
-		}
-		if minor == 7 {
-			return patch >= 2
-		}
-	}
-	return false
 }
 
 func ResetCapabilitiesCache() {
@@ -157,6 +102,7 @@ func InspectBinary(binPath string) *Capabilities {
 		BinaryPath: resolved,
 		Tags:       make(map[string]bool),
 		Features:   make(map[string]bool),
+		HasXHTTP:   true, // podkop-engine поддерживает XHTTP нативно
 	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -173,22 +119,6 @@ func InspectBinary(binPath string) *Capabilities {
 		caps.Minor, _ = strconv.Atoi(matches[2])
 		if len(matches) > 3 && matches[3] != "" {
 			caps.Patch, _ = strconv.Atoi(matches[3])
-		}
-	}
-
-	if caps.Major == 0 && caps.Minor == 0 {
-		if data, err := os.ReadFile("/etc/cheburnet/sing-box-version"); err == nil {
-			vStr := strings.TrimSpace(string(data))
-			output = vStr
-			lowerOutput = strings.ToLower(vStr)
-			reAlt := regexp.MustCompile(`(\d+)\.(\d+)(?:\.(\d+))?`)
-			if m := reAlt.FindStringSubmatch(vStr); len(m) >= 3 {
-				caps.Major, _ = strconv.Atoi(m[1])
-				caps.Minor, _ = strconv.Atoi(m[2])
-				if len(m) > 3 && m[3] != "" {
-					caps.Patch, _ = strconv.Atoi(m[3])
-				}
-			}
 		}
 	}
 
@@ -213,26 +143,9 @@ func InspectBinary(binPath string) *Capabilities {
 		}
 	}
 
-	if strings.Contains(lowerOutput, "pdk") || strings.Contains(lowerOutput, "podkop") || strings.Contains(resolved, "podkop") {
-		caps.IsPodkop = true
-	}
-	if strings.Contains(lowerOutput, "extended") || strings.Contains(lowerOutput, "shtorm") {
-		caps.IsExtended = true
-	}
-	if strings.Contains(lowerOutput, "-lx") || strings.Contains(lowerOutput, " lx") || strings.Contains(lowerOutput, "sing-box-lx") {
-		caps.IsLX = true
-	}
-
-	if caps.Tags["with_xhttp"] || caps.Features["transport.xhttp"] || caps.Features["xhttp"] || caps.IsPodkop {
-		caps.HasXHTTP = true
-	}
 	if caps.Tags["with_awg"] || caps.Tags["with_amneziawg"] {
 		caps.HasAWG = true
 	}
-	if caps.Tags["with_lx_command"] || caps.Tags["with_lxd"] || caps.Tags["with_lx_chain"] {
-		caps.IsLX = true
-	}
-
 	if caps.Features["urltest.fallbacks"] || strings.Contains(lowerOutput, "urltest.fallbacks") {
 		caps.HasFallbacks = true
 	}
@@ -240,78 +153,12 @@ func InspectBinary(binPath string) *Capabilities {
 		caps.HasVLESSEncrypt = true
 	}
 
-	if !caps.IsPodkop {
-		if ExtendedSupportsX25519MLKEM768(output) {
-			caps.SupportX25519MLKEM = true
-		} else if data, err := os.ReadFile("/etc/cheburnet/sing-box-version"); err == nil {
-			if ExtendedSupportsX25519MLKEM768(string(data)) {
-				caps.SupportX25519MLKEM = true
-			}
-		}
-	}
-
-	if !caps.HasXHTTP {
-		if caps.Major > 1 || (caps.Major == 1 && caps.Minor >= 14) || caps.IsExtended || caps.IsLX {
-			caps.HasXHTTP = true
-		} else {
-			caps.HasXHTTP = probeXHTTP(resolved)
-		}
-	}
-
 	cachedCaps[resolved] = caps
 	return caps
 }
 
-func probeXHTTP(binPath string) bool {
-	dummyJSON := `{
-		"log": {"level": "panic"},
-		"outbounds": [{
-			"type": "vless",
-			"tag": "probe-xhttp",
-			"server": "127.0.0.1",
-			"server_port": 443,
-			"uuid": "a8098c1a-f86e-11da-bd1a-00112444be1e",
-			"transport": {
-				"type": "xhttp",
-				"path": "/",
-				"x_padding_bytes": "100-1000"
-			}
-		}]
-	}`
-
-	tmpFile, err := os.CreateTemp("/tmp", "sb-probe-*.json")
-	if err != nil {
-		return false
-	}
-	defer os.Remove(tmpFile.Name())
-
-	if _, err := tmpFile.WriteString(dummyJSON); err != nil {
-		_ = tmpFile.Close()
-		return false
-	}
-	_ = tmpFile.Close()
-
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-
-	cmd := exec.CommandContext(ctx, binPath, "check", "-c", tmpFile.Name())
-	out, err := cmd.CombinedOutput()
-	outStr := string(out)
-
-	if strings.Contains(outStr, "unknown transport type: xhttp") {
-		return false
-	}
-
-	return err == nil || !strings.Contains(outStr, "transport")
-}
-
 func SupportsXHTTP(binPath string) bool {
 	return InspectBinary(binPath).HasXHTTP
-}
-
-func SupportsX25519MLKEM(binPath string) bool {
-	caps := InspectBinary(binPath)
-	return caps.SupportX25519MLKEM
 }
 
 func SupportsFallbacks(binPath string) bool {
@@ -322,21 +169,9 @@ func SupportsVLESSEncryption(binPath string) bool {
 	return InspectBinary(binPath).HasVLESSEncrypt
 }
 
-func IsLX(binPath string) bool {
-	return InspectBinary(binPath).IsLX
-}
-
-func IsExtended(binPath string) bool {
-	return InspectBinary(binPath).IsExtended
-}
-
-func IsPodkop(binPath string) bool {
-	return InspectBinary(binPath).IsPodkop
-}
-
 func buildXHTTPTransport(node *config.GenericNode, binPath string) (map[string]interface{}, error) {
 	if !SupportsXHTTP(binPath) {
-		return nil, fmt.Errorf("skipped: transport '%s' is not supported by current core", node.Network)
+		return nil, fmt.Errorf("skipped: transport '%s' is not supported by podkop-engine", node.Network)
 	}
 
 	tagLower := strings.ToLower(node.Tag)
@@ -402,12 +237,4 @@ func buildXHTTPTransport(node *config.GenericNode, binPath string) (map[string]i
 	}
 
 	return transport, nil
-}
-
-func DetectVersion(binPath string) VersionInfo {
-	caps := InspectBinary(binPath)
-	if caps.Major == 0 && caps.Minor == 0 {
-		return VersionInfo{Major: 1, Minor: 14, Patch: 0}
-	}
-	return VersionInfo{Major: caps.Major, Minor: caps.Minor, Patch: caps.Patch}
 }

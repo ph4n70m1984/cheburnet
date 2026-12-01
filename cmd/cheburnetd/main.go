@@ -37,7 +37,7 @@ import (
 )
 
 var (
-	CheburVersion            = "0.0.1-singbox-dev"
+	CheburVersion            = "0.0.1-podkop-dev"
 	RuntimeConfigPathSingBox = "/tmp/run/cheburnet/sing-box.json"
 	DefaultAPIBind           = "0.0.0.0:8088"
 	PIDFile                  = "/var/run/cheburnetd.pid"
@@ -182,18 +182,18 @@ func showHelp() {
 		"    reload                  Reload configuration without dropping routing\n" +
 		"    list_update             Update subscriptions and rulesets\n" +
 		"    check_updates           Check component and daemon updates\n" +
-		"    upgrade [target]        Run upgrade (target: all | cheburnet | sing-box)\n\n" +
+		"    upgrade [target]        Run upgrade (target: all | cheburnet | podkop-engine)\n\n" +
 		"Diagnostics & Network:\n" +
 		"    check_proxy             Check proxy connectivity through mixed port\n" +
 		"    check_nft               Check NFT rules presence\n" +
 		"    check_nft_rules         Check NFT mangle/proxy rule counters\n" +
-		"    check_engine            Check proxy engine (sing-box) process status\n" +
+		"    check_engine            Check podkop-engine process status\n" +
 		"    check_dns_available     Check local and upstream DNS availability\n" +
 		"    check_logs              Show journal logs filtered by cheburnet\n" +
 		"    global_check            Run end-to-end system diagnostic\n\n" +
 		"Inspection & Management:\n" +
 		"    show_config             Display parsed UCI configuration\n" +
-		"    show_engine_config      Show generated JSON config of sing-box\n" +
+		"    show_engine_config      Show generated JSON config of podkop-engine\n" +
 		"    show_version            Show Chebur.NET daemon version\n" +
 		"    get_status              Get daemon status (JSON)\n" +
 		"    get_system_info         Get device and OS specs (JSON)\n")
@@ -504,9 +504,9 @@ func acquirePIDLock(pidPath string) (*os.File, error) {
 }
 
 // seamlessSelfExec выполняет бесшовную замену бинарника cheburnetd поверх текущего PID
-// через syscall.Exec без сброса nftables, маршрутов и без остановки процесса sing-box.
+// через syscall.Exec без сброса nftables, маршрутов и без остановки процесса podkop-engine.
 func (a *App) seamlessSelfExec(pidLockFile *os.File) {
-	log.Println("[updater] Initiating seamless self-exec of /usr/bin/cheburnetd (keeping sing-box and nftables active)...")
+	log.Println("[updater] Initiating seamless self-exec of /usr/bin/cheburnetd (keeping podkop-engine and nftables active)...")
 
 	if a.server != nil {
 		_ = a.server.Shutdown()
@@ -645,7 +645,7 @@ func runDaemon() {
 		_ = network.FlushNFTRules()
 		network.RestoreDnsmasq()
 	} else {
-		log.Printf("[INFO] Seamless exec startup detected (version: %s): preserving active routing, nftables, and sing-box process", CheburVersion)
+		log.Printf("[INFO] Seamless exec startup detected (version: %s): preserving active routing, nftables, and podkop-engine process", CheburVersion)
 	}
 
 	defer func() {
@@ -673,7 +673,7 @@ func runDaemon() {
 
 	setupBootstrapResolver(initialConfig)
 
-	initialConfig.Engine = "sing-box"
+	initialConfig.Engine = "podkop-engine"
 	if initialConfig.RulesetUpdateInterval == "" {
 		initialConfig.RulesetUpdateInterval = "72h"
 	}
@@ -869,11 +869,11 @@ func runDaemon() {
 
 	if isSeamlessExec {
 		if err := app.adoptOrStartActiveEngine(daemonCtx); err != nil {
-			log.Fatalf("[FATAL] Engine sing-box failed to adopt/start: %v", err)
+			log.Fatalf("[FATAL] Engine podkop-engine failed to adopt/start: %v", err)
 		}
 	} else {
 		if err := app.startActiveEngine(daemonCtx); err != nil {
-			log.Fatalf("[FATAL] Engine sing-box failed to start: %v", err)
+			log.Fatalf("[FATAL] Engine podkop-engine failed to start: %v", err)
 		}
 	}
 
@@ -899,10 +899,10 @@ func runDaemon() {
 			return cfg.AutoUpdate
 		},
 		func(upgradedTarget string) {
-			if upgradedTarget == "sing-box" {
-				log.Println("[INFO] Restarting sing-box engine process after core auto-upgrade (without reboot)...")
+			if upgradedTarget == "podkop-engine" || upgradedTarget == "sing-box" {
+				log.Println("[INFO] Restarting podkop-engine process after core auto-upgrade (without reboot)...")
 				if err := app.singboxEng.RestartProcess(daemonCtx, RuntimeConfigPathSingBox); err != nil {
-					log.Printf("[ERROR] Failed to restart sing-box after auto-upgrade: %v", err)
+					log.Printf("[ERROR] Failed to restart podkop-engine after auto-upgrade: %v", err)
 				}
 				return
 			}
@@ -930,9 +930,6 @@ func runDaemon() {
 		subWorker,
 		updManager,
 		app.getCurrentEngine,
-		func(name string) error {
-			return fmt.Errorf("engine switching is disabled: sing-box is the dedicated core")
-		},
 		app.rulesCron,
 		diagEngine,
 		func(action string) error {
@@ -1190,7 +1187,7 @@ func (a *App) reloadActiveEngineLocked(ctx context.Context) error {
 	}
 
 	if err := engine.SafeReload(ctx, eng, &candidate, targetPath); err != nil {
-		log.Printf("[ERROR] SafeReload candidate aborted: sing-box rejected candidate config: %v (nftables kept untouched)", err)
+		log.Printf("[ERROR] SafeReload candidate aborted: podkop-engine rejected candidate config: %v (nftables kept untouched)", err)
 		return fmt.Errorf("candidate engine reload rejected: %w", err)
 	}
 
@@ -1268,7 +1265,7 @@ func (a *App) reloadActiveEngineLocked(ctx context.Context) error {
 		a.adaptiveWorker.Trigger()
 	}
 
-	log.Printf("[INFO] Reload synchronized: sing-box core and nftables are aligned (ifaces: %v, global: %v, tproxy_port: %d)", ifaces, isGlobal, candidate.TProxyPort)
+	log.Printf("[INFO] Reload synchronized: podkop-engine core and nftables are aligned (ifaces: %v, global: %v, tproxy_port: %d)", ifaces, isGlobal, candidate.TProxyPort)
 	return nil
 }
 
@@ -1300,17 +1297,17 @@ func (a *App) adoptOrStartActiveEngine(ctx context.Context) error {
 	targetPath := RuntimeConfigPathSingBox
 
 	if err := a.singboxEng.EnsureAssets(ctx); err != nil {
-		return fmt.Errorf("ensure assets for sing-box failed: %w", err)
+		return fmt.Errorf("ensure assets for podkop-engine failed: %w", err)
 	}
 
 	if _, statErr := os.Stat(targetPath); statErr != nil {
 		if err := a.singboxEng.BuildConfig(&cfg, targetPath); err != nil {
-			return fmt.Errorf("build sing-box config failed: %w", err)
+			return fmt.Errorf("build podkop-engine config failed: %w", err)
 		}
 	}
 
 	if err := a.singboxEng.ValidateConfig(ctx, targetPath); err != nil {
-		return fmt.Errorf("sing-box validate config failed: %w", err)
+		return fmt.Errorf("podkop-engine validate config failed: %w", err)
 	}
 
 	return a.singboxEng.AdoptOrStart(ctx, targetPath)
@@ -1332,7 +1329,7 @@ func (a *App) startActiveEngine(ctx context.Context) error {
 	targetPath := RuntimeConfigPathSingBox
 
 	if err := a.singboxEng.EnsureAssets(ctx); err != nil {
-		return fmt.Errorf("ensure assets for sing-box failed: %w", err)
+		return fmt.Errorf("ensure assets for podkop-engine failed: %w", err)
 	}
 
 	if err := eng.BuildConfig(&cfg, targetPath); err != nil {
@@ -1340,7 +1337,7 @@ func (a *App) startActiveEngine(ctx context.Context) error {
 	}
 
 	if err := a.singboxEng.ValidateConfig(ctx, targetPath); err != nil {
-		return fmt.Errorf("sing-box validate config failed: %w", err)
+		return fmt.Errorf("podkop-engine validate config failed: %w", err)
 	}
 
 	return eng.Start(ctx, targetPath)
@@ -1643,7 +1640,7 @@ func cliCheckNFT() {
 func cliCheckEngine() {
 	sbRunning := exec.Command("pgrep", "-f", "sing-box").Run() == nil
 	res := map[string]interface{}{
-		"sing_box_running": sbRunning,
+		"podkop_engine_running": sbRunning,
 	}
 	data, _ := json.MarshalIndent(res, "", "  ")
 	fmt.Println(string(data))
@@ -1788,9 +1785,9 @@ func cliShowEngineConfig() {
 
 	var prettyJSON bytes.Buffer
 	if err := json.Indent(&prettyJSON, raw, "", "  "); err == nil {
-		fmt.Printf("--- Active sing-box config (%s) ---\n%s\n", resolvedPath, prettyJSON.String())
+		fmt.Printf("--- Active podkop-engine config (%s) ---\n%s\n", resolvedPath, prettyJSON.String())
 	} else {
-		fmt.Printf("--- Active sing-box config (%s) ---\n%s\n", resolvedPath, string(raw))
+		fmt.Printf("--- Active podkop-engine config (%s) ---\n%s\n", resolvedPath, string(raw))
 	}
 }
 
