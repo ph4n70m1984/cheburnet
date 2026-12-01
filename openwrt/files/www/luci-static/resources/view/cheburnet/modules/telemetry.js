@@ -48,7 +48,7 @@ return baseclass.extend({
 
         var html = '<ul style="margin:0; padding-left:20px; line-height: 1.8; color:var(--cb-text-main);">';
         html += this.formatComponentStatus('Chebur.NET', r.cheburnet);
-        html += this.formatComponentStatus('Sing-box', r.sing_box);
+        html += this.formatComponentStatus('podkop-engine', r.sing_box);
         html += '</ul>';
 
         var hasAppUpdate = !!(r.cheburnet && r.cheburnet.has_update);
@@ -79,7 +79,7 @@ return baseclass.extend({
             alerts.push('Chebur.NET: ' + data.cheburnet.current + ' → ' + data.cheburnet.latest);
         }
         if (data.sing_box && data.sing_box.installed && data.sing_box.has_update) {
-            alerts.push('Sing-box: ' + data.sing_box.current + ' → ' + data.sing_box.latest);
+            alerts.push('podkop-engine: ' + data.sing_box.current + ' → ' + data.sing_box.latest);
         }
 
         if (alerts.length > 0) {
@@ -477,23 +477,10 @@ return baseclass.extend({
                 'style': 'font-size: 12px; margin: 0; padding: 4px 12px;',
                 'click': function(e) {
                     e.preventDefault();
-                    ui.showIndicator('updating-system', _('Проверка свободного места и установка обновлений...'));
-                    fetch('http://' + window.location.hostname + ':8088/api/v1/updates/upgrade', {
-                        method: 'POST',
-                        headers: getAuthHeaders({ 'Content-Type': 'application/json' }),
-                        body: JSON.stringify({ target: 'all' })
-                    })
-                    .then(function(r) { return r.json(); })
-                    .then(function(data) {
-                        ui.hideIndicator('updating-system');
-                        if (data && data.error) {
-                            ui.addNotification(null, E('p', {}, _('Ошибка установки: ') + data.error), 'error');
-                        }
-                    })
-                    .catch(function(err) {
-                        ui.hideIndicator('updating-system');
-                        ui.addNotification(null, E('p', {}, _('Сетевая ошибка: ') + err), 'error');
-                    });
+                    updateBanner.style.display = 'none';
+                    if (typeof window.cheburPerformUpgrade === 'function') {
+                        window.cheburPerformUpgrade(e);
+                    }
                 }
             }, _('Обновить сейчас'))
         ]);
