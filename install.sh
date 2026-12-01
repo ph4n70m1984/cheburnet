@@ -3,8 +3,6 @@
 set -e
 
 REPO_CHEBUR="ph4n70m1984/cheburnet"
-REPO_SB_EXTENDED="${REPO_SB_EXTENDED:-"shtorm-7/sing-box-extended"}"
-REPO_SB_LX="${REPO_SB_LX:-"Leadaxe/sing-box-lx"}"
 REPO_PODKOP="${REPO_PODKOP:-"FiyeroT/podkop-engine"}"
 DEST_FILE="/usr/bin/sing-box"
 SERVICE_NAME="cheburnet"
@@ -20,35 +18,39 @@ mkdir -p "$WORK_DIR"
 SERVICE_STOPPED="0"
 DNS_BACKED_UP="0"
 
+restore_dns() {
+    if [ "$DNS_BACKED_UP" = "1" ]; then
+        [ -f "/tmp/resolv.conf.bak" ] && mv -f "/tmp/resolv.conf.bak" "/tmp/resolv.conf" 2>/dev/null || true
+        [ -f "/tmp/resolv.conf.auto.bak" ] && mv -f "/tmp/resolv.conf.auto.bak" "/tmp/resolv.conf.auto" 2>/dev/null || true
+        DNS_BACKED_UP="0"
+    fi
+}
+
 cleanup() {
     stty echo 2>/dev/null || true
     printf "\n${R}[!] Прервано пользователем.${N}\n"
     [ -n "$WORK_DIR" ] && rm -rf "$WORK_DIR"
-    if [ "$DNS_BACKED_UP" = "1" ]; then
-        [ -f "/tmp/resolv.conf.bak" ] && mv -f "/tmp/resolv.conf.bak" "/tmp/resolv.conf" 2>/dev/null || true
-        [ -f "/tmp/resolv.conf.auto.bak" ] && mv -f "/tmp/resolv.conf.auto.bak" "/tmp/resolv.conf.auto" 2>/dev/null || true
-    fi
+    restore_dns
     if [ "$SERVICE_STOPPED" = "1" ]; then
         /etc/init.d/"$SERVICE_NAME" start >/dev/null 2>&1 || true
     fi
     exit 1
 }
 
-trap cleanup INT
+trap cleanup INT TERM
 
 fail() {
     stty echo 2>/dev/null || true
     printf "${R}[!] Ошибка: %s${N}\n" "$1"
     [ -n "$WORK_DIR" ] && rm -rf "$WORK_DIR"
-    if [ "$DNS_BACKED_UP" = "1" ]; then
-        [ -f "/tmp/resolv.conf.bak" ] && mv -f "/tmp/resolv.conf.bak" "/tmp/resolv.conf" 2>/dev/null || true
-        [ -f "/tmp/resolv.conf.auto.bak" ] && mv -f "/tmp/resolv.conf.auto.bak" "/tmp/resolv.conf.auto" 2>/dev/null || true
+    restore_dns
+    if [ "$SERVICE_STOPPED" = "1" ]; then
+        /etc/init.d/"$SERVICE_NAME" start >/dev/null 2>&1 || true
     fi
-    [ "$SERVICE_STOPPED" = "1" ] && /etc/init.d/"$SERVICE_NAME" start >/dev/null 2>&1 || true
     exit 1
 }
 
-# 1. Проверка поддержки read -t
+# 1. Проверка поддержки read -t (BusyBox ash)
 READ_TIMEOUT_SUPPORTED="1"
 _READ_TIMEOUT_TEST=$( (read -r -t 0 _test) 2>&1 </dev/null )
 case "$_READ_TIMEOUT_TEST" in
@@ -68,7 +70,7 @@ read_input() {
     READ_VALUE=$(echo "$READ_VALUE" | tr -d '\r\n ')
 }
 
-# 2. Сетевой транспорт исключительно через wget
+# 2. Сетевой транспорт через wget
 if ! command -v wget >/dev/null 2>&1; then
     fail "Утилита wget не найдена в системе."
 fi
@@ -93,15 +95,6 @@ setup_fallback_dns() {
 
     printf "nameserver 8.8.8.8\nnameserver 77.88.8.8\n" > /tmp/resolv.conf
     printf "nameserver 8.8.8.8\nnameserver 77.88.8.8\n" > /tmp/resolv.conf.auto
-
-    if command -v uci >/dev/null 2>&1; then
-        while uci -q delete dhcp.@dnsmasq[0].server; do :; done
-        uci add_list dhcp.@dnsmasq[0].server='8.8.8.8'
-        uci add_list dhcp.@dnsmasq[0].server='77.88.8.8'
-        uci set dhcp.@dnsmasq[0].noresolv='1'
-        uci commit dhcp
-        /etc/init.d/dnsmasq restart >/dev/null 2>&1 || true
-    fi
 }
 
 # 3. Определение пакетного менеджера и архитектуры OpenWrt
@@ -144,39 +137,38 @@ case "$HOST_ARCH" in
     *)                    fail "Архитектура $HOST_ARCH не поддерживается." ;;
 esac
 
-CURRENT_SB_VER=""
-if [ -f "/etc/cheburnet/sing-box-version" ]; then
-    CURRENT_SB_VER=$(head -n 1 /etc/cheburnet/sing-box-version | tr -d '\r\n')
+# Определение текущих установленных версий
+CURRENT_ENGINE_VER=""
+if command -v podkop-engine >/dev/null 2>&1; then
+    CURRENT_ENGINE_VER=$(podkop-engine version 2>/dev/null | head -n 1 | awk '{print $3}' | tr -d 'v') || true
+elif [ -f "$DEST_FILE" ]; then
+    CURRENT_ENGINE_VER=$("$DEST_FILE" version 2>/dev/null | head -n 1 | awk '{print $3}' | tr -d 'v') || true
 fi
-if [ -z "$CURRENT_SB_VER" ] && [ -f "$DEST_FILE" ]; then
-    CURRENT_SB_VER=$("$DEST_FILE" version 2>/dev/null | head -n 1 | awk '{print $3}') || true
+if [ -z "$CURRENT_ENGINE_VER" ] && [ -f "/etc/cheburnet/sing-box-version" ]; then
+    CURRENT_ENGINE_VER=$(head -n 1 /etc/cheburnet/sing-box-version | tr -d '\r\nv')
 fi
 
 CURRENT_CHEBUR_VER=""
 if command -v cheburnetd >/dev/null 2>&1; then
     VER_RAW=$(cheburnetd show_version 2>/dev/null || true)
-    CURRENT_CHEBUR_VER=$(echo "$VER_RAW" | awk '{print $NF}' | tr -d 'v')
+    CURRENT_CHEBUR_VER=$(echo "$VER_RAW" | awk '{print $NF}' | tr -d 'v\r\n')
 fi
 
 if [ -z "$CURRENT_CHEBUR_VER" ]; then
     if [ "$PKG_MANAGER" = "apk" ]; then
-        CURRENT_CHEBUR_VER=$(apk info -e luci-app-cheburnet 2>/dev/null | awk -F'-' '{print $(NF-1)}' || true)
+        CURRENT_CHEBUR_VER=$(apk info -v luci-app-cheburnet 2>/dev/null | sed -n 's/^luci-app-cheburnet-//p' | head -n 1 || true)
     elif [ "$PKG_MANAGER" = "opkg" ]; then
-        CURRENT_CHEBUR_VER=$(opkg status luci-app-cheburnet 2>/dev/null | awk '/^Version:/ {print $2}')
+        CURRENT_CHEBUR_VER=$(opkg status luci-app-cheburnet 2>/dev/null | awk '/^Version:/ {print $2}' | head -n 1)
     fi
 fi
 
-if [ -z "$CURRENT_CHEBUR_VER" ] && [ -f /usr/bin/cheburnetd ]; then
-    CURRENT_CHEBUR_VER="установлен (версия не определена)"
-fi
-
 printf "\n${C}====================================================${N}\n"
-printf "${C}   Установка / Обновление Chebur.NET & Ядра        ${N}\n"
+printf "${C}   Установка / Обновление Chebur.NET & Engine       ${N}\n"
 printf "${C}====================================================${N}\n"
 printf "  Архитектура хоста:    ${Y}%s (%s)${N}\n" "$HOST_ARCH" "$ARCH_SUFFIX"
 printf "  Таргет OpenWrt:       ${Y}%s${N}\n" "${TARGET_PACKAGE_ARCH:-$CHEBUR_ARCH}"
-printf "  Пакетный менеджер:    ${Y}%s (%s)${N}\n" "$PKG_MANAGER" "$PKG_EXT"
-printf "  Текущее ядро:         ${Y}%s${N}\n" "${CURRENT_SB_VER:-не установлено}"
+printf "  Пакетный менеджер:    ${Y}%s (.%s)${N}\n" "$PKG_MANAGER" "$PKG_EXT"
+printf "  Текущий podkop-engine:${Y}%s${N}\n" "${CURRENT_ENGINE_VER:-не установлен}"
 printf "  Текущий Chebur.NET:   ${Y}%s${N}\n\n" "${CURRENT_CHEBUR_VER:-не установлен}"
 
 stop_cheburnet_service() {
@@ -197,14 +189,14 @@ fi
 
 echo "Выбор канала установки Chebur.NET:"
 echo "  1) Стабильный канал (Release)"
-echo "  2) Бета-канал (Beta / Pre-release с поддержкой свежих функций)"
+echo "  2) Бета-канал (Beta / Pre-release — последние сборки)"
 if [ "$CURRENT_UCI_CHANNEL" = "beta" ]; then
     DEF_CHAN_CHOICE="2"
 else
     DEF_CHAN_CHOICE="1"
 fi
 printf "${C}[>] Выберите канал [1-2] (по умолчанию %s): ${N}" "$DEF_CHAN_CHOICE"
-read_input 30
+read_input 20
 CHOICE_CHAN="${READ_VALUE:-$DEF_CHAN_CHOICE}"
 
 case "$CHOICE_CHAN" in
@@ -218,14 +210,14 @@ case "$CHOICE_CHAN" in
         ;;
 esac
 
-# 5. Функция установки podkop-engine из официальных релизов (.ipk / .apk)
+# 5. Установка / обновление podkop-engine до последней версии
 install_podkop_engine() {
-    printf "${C}[*] Поиск релизов podkop-engine (${REPO_PODKOP})...${N}\n"
+    printf "${C}[*] Поиск последнего релиза podkop-engine (${REPO_PODKOP})...${N}\n"
     TARGET_ARCH="${TARGET_PACKAGE_ARCH:-$CHEBUR_ARCH}"
 
     PODKOP_JSON=$(api_get "https://api.github.com/repos/${REPO_PODKOP}/releases/latest")
     if [ -z "$PODKOP_JSON" ] || echo "$PODKOP_JSON" | grep -q '"message":'; then
-        PODKOP_JSON=$(api_get "https://api.github.com/repos/${REPO_PODKOP}/releases?per_page=1")
+        PODKOP_JSON=$(api_get "https://api.github.com/repos/${REPO_PODKOP}/releases?per_page=5")
     fi
 
     PARSED_PODKOP=$(echo "$PODKOP_JSON" | awk -v arch="$TARGET_ARCH" -v h_arch="$HOST_ARCH" -v ext="$PKG_EXT" '
@@ -234,12 +226,14 @@ install_podkop_engine() {
             sub(/.*"tag_name":[[:space:]]*"/, "", t)
             sub(/".*/, "", t)
             cur_tag = t
+            is_draft = 0
         }
+        /"draft":[[:space:]]*true/ { is_draft = 1 }
         /"browser_download_url":/ {
             u = $0
             sub(/.*"browser_download_url":[[:space:]]*"/, "", u)
             sub(/".*/, "", u)
-            if (u ~ "\\." ext "$") {
+            if (!is_draft && u ~ "\\." ext "$") {
                 if (u !~ "podkop-engine-full") next
                 u_low = tolower(u)
                 score = 0
@@ -278,10 +272,8 @@ install_podkop_engine() {
     ')
 
     if [ -z "$PARSED_PODKOP" ]; then
-        FALLBACK_TAG="v1.14.2-r14"
-        FALLBACK_VER="1.14.2-r14"
-        FALLBACK_NAME=""
-
+        FALLBACK_TAG="v1.14.6-r30"
+        FALLBACK_VER="1.14.6-r30"
         case "$TARGET_ARCH" in
             *a53*|aarch64*) FALLBACK_NAME="podkop-engine-full_${FALLBACK_VER}_openwrt_aarch64_cortex-a53.${PKG_EXT}" ;;
             *a72*)          FALLBACK_NAME="podkop-engine-full_${FALLBACK_VER}_openwrt_aarch64_cortex-a72.${PKG_EXT}" ;;
@@ -289,7 +281,6 @@ install_podkop_engine() {
             *x86_64*)       FALLBACK_NAME="podkop-engine-full_${FALLBACK_VER}_openwrt_x86_64.${PKG_EXT}" ;;
             *)              FALLBACK_NAME="podkop-engine-full_${FALLBACK_VER}_openwrt_aarch64_generic.${PKG_EXT}" ;;
         esac
-
         URL_VAL="https://github.com/${REPO_PODKOP}/releases/download/${FALLBACK_TAG}/${FALLBACK_NAME}"
         TAG_VAL="$FALLBACK_TAG"
     else
@@ -297,21 +288,33 @@ install_podkop_engine() {
         URL_VAL=$(echo "$PARSED_PODKOP" | cut -d '|' -f 2)
     fi
 
-    PKG_FILE="$WORK_DIR/$(basename "$URL_VAL")"
+    CLEAN_TARGET_TAG=$(echo "$TAG_VAL" | tr -d 'v')
+    if [ -n "$CURRENT_ENGINE_VER" ] && echo "$CURRENT_ENGINE_VER" | grep -q "${CLEAN_TARGET_TAG%-*}"; then
+        printf "  Найден релиз podkop-engine: ${Y}%s${N} (текущий: ${G}%s${N})\n" "$TAG_VAL" "$CURRENT_ENGINE_VER"
+        printf "${C}[>] Обновить/переустановить podkop-engine? [Y/n]: ${N}"
+        read_input 15
+        case "$READ_VALUE" in
+            n|N|н|Н)
+                printf "${Y}[*] Пропуск обновления podkop-engine.${N}\n\n"
+                return 0
+                ;;
+        esac
+    fi
 
-    printf "  Целевой пакет: ${Y}%s${N} (%s)\n" "${TAG_VAL:-v1.14.2-r14}" "$(basename "$URL_VAL")"
+    PKG_FILE="$WORK_DIR/$(basename "$URL_VAL")"
+    printf "  Целевой пакет: ${Y}%s${N} (%s)\n" "$TAG_VAL" "$(basename "$URL_VAL")"
     printf "${C}[*] Скачивание podkop-engine...${N}\n"
     $DOWNLOAD "$PKG_FILE" "$URL_VAL" || fail "Не удалось скачать пакет podkop-engine"
-    [ -s "$PKG_FILE" ] || fail "Скачанный пакет пуст."
+    [ -s "$PKG_FILE" ] || fail "Скачанный пакет podkop-engine пуст."
 
     stop_cheburnet_service
 
     printf "${C}[*] Установка пакета podkop-engine...${N}\n"
     if [ "$PKG_MANAGER" = "apk" ]; then
-        apk del sing-box sing-box-tiny podkop-engine 2>/dev/null || true
-        apk add --allow-untrusted "$PKG_FILE" '!podkop-engine' || fail "Ошибка установки podkop-engine через apk"
+        apk del sing-box sing-box-tiny podkop-engine podkop-engine-full 2>/dev/null || true
+        apk add --allow-untrusted "$PKG_FILE" || fail "Ошибка установки podkop-engine через apk"
     else
-        opkg remove --force-depends sing-box sing-box-tiny podkop-engine >/dev/null 2>&1 || true
+        opkg remove --force-depends sing-box sing-box-tiny podkop-engine podkop-engine-full >/dev/null 2>&1 || true
         opkg install --force-depends "$PKG_FILE" || fail "Ошибка установки podkop-engine через opkg"
     fi
 
@@ -325,184 +328,57 @@ install_podkop_engine() {
     mkdir -p /etc/cheburnet
     echo "${NEW_VER:-$TAG_VAL}" > /etc/cheburnet/sing-box-version
 
-    [ -f "/etc/init.d/podkop" ] && /etc/init.d/podkop restart >/dev/null 2>&1 || true
-
     printf "${G}[✓] podkop-engine успешно установлен: %s${N}\n\n" "${NEW_VER:-$TAG_VAL}"
 }
 
-# 6. Функция установки сторонних форков бинарников (extended / lx)
-install_custom_singbox() {
-    PKG_NAME="$1"
-    GH_REPO="$2"
-    DISPLAY_NAME="$3"
-
-    printf "${C}[*] Поиск релизов %s на GitHub (${GH_REPO})...${N}\n" "$DISPLAY_NAME"
-    SB_JSON=$(api_get "https://api.github.com/repos/${GH_REPO}/releases?per_page=10")
-    [ -z "$SB_JSON" ] && fail "Не удалось получить список релизов ${DISPLAY_NAME} из ${GH_REPO}."
-
-    PARSED_SB=$(echo "$SB_JSON" | awk -v arch1="$ARCH_SUFFIX" -v arch2="$CHEBUR_ARCH" '
-        /"tag_name":/ {
-            t = $0
-            sub(/.*"tag_name":[[:space:]]*"/, "", t)
-            sub(/".*/, "", t)
-            cur_tag = t
-            is_draft = 0
-        }
-        /"draft":[[:space:]]*true/ { is_draft = 1 }
-        /"browser_download_url":/ {
-            u = $0
-            sub(/.*"browser_download_url":[[:space:]]*"/, "", u)
-            sub(/".*/, "", u)
-            if (cur_tag != "" && !is_draft) {
-                u_low = tolower(u)
-
-                if (u_low ~ "sfa" || u_low ~ "android" || u_low ~ "windows" || u_low ~ "\\.apk$" || u_low ~ "\\.exe$" || u_low ~ "darwin" || u_low ~ "macos") next
-                if (u_low !~ "linux") next
-
-                a1 = tolower(arch1); a2 = tolower(arch2)
-                matched = 0
-
-                if (a1 != "" && u_low ~ ("linux-" a1)) matched = 1
-                if (!matched && a2 != "" && u_low ~ ("linux-" a2)) matched = 1
-                if (!matched && a1 != "" && u_low ~ a1) matched = 1
-
-                if (a1 ~ "softfloat" && u_low !~ "softfloat" && u_low ~ "mips") matched = 0
-                if (a1 == "arm64" && u_low ~ "armv") matched = 0
-
-                if (matched && !found_url) {
-                    found_url = u
-                    found_tag = cur_tag
-                }
-            }
-        }
-        END {
-            if (found_url != "") print found_tag "|" found_url
-        }
-    ')
-
-    [ -z "$PARSED_SB" ] && fail "Не найден подходящий Linux-бинарник ${DISPLAY_NAME} под архитектуру ${ARCH_SUFFIX} в ${GH_REPO}."
-
-    TAG_VAL=$(echo "$PARSED_SB" | cut -d '|' -f 1)
-    URL_VAL=$(echo "$PARSED_SB" | cut -d '|' -f 2)
-    printf "  Целевой релиз %s: ${Y}%s${N} (%s)\n" "$DISPLAY_NAME" "$TAG_VAL" "$(basename "$URL_VAL")"
-
-    ARCHIVE_FILE="$WORK_DIR/$(basename "$URL_VAL")"
-    printf "${C}[*] Скачивание %s...${N}\n" "$DISPLAY_NAME"
-    $DOWNLOAD "$ARCHIVE_FILE" "$URL_VAL" || fail "Не удалось скачать ${DISPLAY_NAME}"
-    [ -s "$ARCHIVE_FILE" ] || fail "Скачанный файл ${DISPLAY_NAME} пуст или повреждён."
-
-    stop_cheburnet_service
-
-    printf "${C}[*] Удаление предыдущей версии ядра sing-box...${N}\n"
-    rm -f "$DEST_FILE" /usr/bin/sing-box-extended /usr/bin/sing-box-lx 2>/dev/null || true
-
-    printf "${C}[*] Установка нового ядра %s...${N}\n" "$DISPLAY_NAME"
-    EXTRACT_DIR="$WORK_DIR/extracted_${PKG_NAME}"
-    mkdir -p "$EXTRACT_DIR"
-
-    case "$ARCHIVE_FILE" in
-        *.tar.gz|*.tgz)
-            tar -xzf "$ARCHIVE_FILE" -C "$EXTRACT_DIR"
-            FOUND_BIN=$(find "$EXTRACT_DIR" -type f \( -name "sing-box" -o -name "$PKG_NAME" \) | head -n 1)
-            [ -z "$FOUND_BIN" ] && FOUND_BIN=$(find "$EXTRACT_DIR" -type f -perm -111 | head -n 1)
-            [ -z "$FOUND_BIN" ] && fail "Бинарный файл не найден внутри архива ${DISPLAY_NAME}."
-            cp -f "$FOUND_BIN" "$DEST_FILE"
-            ;;
-        *.gz)
-            gzip -dc "$ARCHIVE_FILE" > "$DEST_FILE" 2>/dev/null || gunzip -c "$ARCHIVE_FILE" > "$DEST_FILE" 2>/dev/null || fail "Ошибка распаковки gzip"
-            ;;
-        *)
-            cp -f "$ARCHIVE_FILE" "$DEST_FILE"
-            ;;
-    esac
-
-    chmod 755 "$DEST_FILE" 2>/dev/null || true
-    ln -sf "$DEST_FILE" "/usr/bin/${PKG_NAME}" 2>/dev/null || true
-
-    NEW_VER=$("$DEST_FILE" version 2>/dev/null | head -n 1 | awk '{print $3}') || true
-    [ -z "$NEW_VER" ] && fail "Установленный бинарник $DEST_FILE не запускается."
-
-    mkdir -p /etc/cheburnet
-    echo "${NEW_VER:-$TAG_VAL}" > /etc/cheburnet/sing-box-version
-
-    printf "${G}[✓] %s успешно установлен: %s${N}\n\n" "$DISPLAY_NAME" "${NEW_VER:-$TAG_VAL}"
-}
-
-# 7. Выбор ядра
-DEF_SB_CHOICE="1"
-if [ -n "$CURRENT_SB_VER" ]; then
-    if echo "$CURRENT_SB_VER" | grep -qi "pdk"; then
-        DEF_SB_CHOICE="1"
-    elif echo "$CURRENT_SB_VER" | grep -qi "extended"; then
-        DEF_SB_CHOICE="3"
-    elif echo "$CURRENT_SB_VER" | grep -qi "lx"; then
-        DEF_SB_CHOICE="4"
-    fi
-fi
-
-echo "Операции с ядром маршрутизации:"
-echo "  1) Установить / Обновить podkop-engine (${REPO_PODKOP} r10/r11/r14)"
-echo "  2) Установить / Обновить официальный ванильный sing-box ($PKG_MANAGER)"
-echo "  3) Установить / Обновить sing-box-extended ($REPO_SB_EXTENDED)"
-echo "  4) Установить / Обновить sing-box-lx ($REPO_SB_LX)"
-echo "  0) Пропустить обновление ядра"
-printf "${C}[>] Ваш выбор [0-4] (по умолчанию %s): ${N}" "$DEF_SB_CHOICE"
-read_input 30
-CHOICE_SB="${READ_VALUE:-$DEF_SB_CHOICE}"
-
-case "$CHOICE_SB" in
-    1)
-        install_podkop_engine
-        ;;
-    2)
-        printf "${C}[*] Установка официального sing-box через %s...${N}\n" "$PKG_MANAGER"
-        stop_cheburnet_service
-        rm -f "$DEST_FILE" /usr/bin/sing-box-extended /usr/bin/sing-box-lx /etc/cheburnet/sing-box-version 2>/dev/null || true
-        if [ "$PKG_MANAGER" = "apk" ]; then
-            apk update && apk add --upgrade sing-box
-        else
-            opkg update && opkg install sing-box --force-reinstall
-        fi
-        NEW_SB_VER=$("$DEST_FILE" version 2>/dev/null | head -n 1 | awk '{print $3}') || true
-        printf "${G}[✓] Официальный sing-box успешно установлен: %s${N}\n\n" "${NEW_SB_VER:-готово}"
-        ;;
-    3)
-        install_custom_singbox "sing-box-extended" "$REPO_SB_EXTENDED" "sing-box-extended"
-        ;;
-    4)
-        install_custom_singbox "sing-box-lx" "$REPO_SB_LX" "sing-box-lx"
-        ;;
-    0)
-        printf "${Y}[*] Пропуск обновления ядра.${N}\n\n"
-        ;;
-    *)
-        printf "${Y}[!] Неизвестный выбор. Пропуск ядра.${N}\n\n"
-        ;;
+printf "${C}[>] Установить / обновить ядро podkop-engine до последней версии? [Y/n]: ${N}"
+read_input 15
+case "$READ_VALUE" in
+    n|N|н|Н) printf "${Y}[*] Пропуск обновления ядра.${N}\n\n" ;;
+    *) install_podkop_engine ;;
 esac
 
-# 8. Проверка системных зависимостей
+# 6. Проверка системных зависимостей
 printf "${C}[*] Проверка зависимостей (nftables, kmod-nft-tproxy, ip-full, ca-bundle)...${N}\n"
 if [ "$PKG_MANAGER" = "apk" ]; then
-    apk update
-    apk add --no-cache --upgrade nftables kmod-nft-tproxy ip-full ca-bundle
+    apk update >/dev/null 2>&1 || true
+    apk add --no-cache --upgrade nftables kmod-nft-tproxy ip-full ca-bundle >/dev/null 2>&1 || true
 else
-    opkg update
-    opkg install nftables kmod-nft-tproxy ip-full ca-bundle
+    opkg update >/dev/null 2>&1 || true
+    opkg install nftables kmod-nft-tproxy ip-full ca-bundle >/dev/null 2>&1 || true
 fi
 
-# 9. Поиск и установка Chebur.NET
+# 7. Поиск и установка последней версии Chebur.NET
 printf "\n${C}[*] Получение списка релизов Chebur.NET с GitHub...${N}\n"
 TARGET_ARCH="${TARGET_PACKAGE_ARCH:-$CHEBUR_ARCH}"
-RELEASES_LIST_JSON=$(api_get "https://api.github.com/repos/${REPO_CHEBUR}/releases?per_page=25")
+RELEASES_LIST_JSON=$(api_get "https://api.github.com/repos/${REPO_CHEBUR}/releases?per_page=30")
 
 PARSED_DATA=""
 if [ -n "$RELEASES_LIST_JSON" ] && ! echo "$RELEASES_LIST_JSON" | grep -q '"message":'; then
     PARSED_DATA=$(echo "$RELEASES_LIST_JSON" | awk -v chan="$SELECTED_CHANNEL" -v arch="$TARGET_ARCH" -v h_arch="$HOST_ARCH" -v ext="$PKG_EXT" '
+        function ver_gt(v1, v2,    p1, p2, m1, m2, n1, n2, i, a, b, maxk) {
+            split(v1, p1, "-")
+            split(v2, p2, "-")
+            n1 = split(p1[1], a, ".")
+            n2 = split(p2[1], b, ".")
+            maxk = (n1 > n2 ? n1 : n2)
+            for (i = 1; i <= maxk; i++) {
+                if ((a[i] + 0) > (b[i] + 0)) return 1
+                if ((a[i] + 0) < (b[i] + 0)) return 0
+            }
+            # Стабильный релиз без суффикса старше пререлиза (0.0.8.49 > 0.0.8.49-beta.12)
+            if (p1[2] == "" && p2[2] != "") return 1
+            if (p1[2] != "" && p2[2] == "") return 0
+            # Сравнение номера беты (beta.12 > beta.5)
+            gsub(/[^0-9]/, "", p1[2])
+            gsub(/[^0-9]/, "", p2[2])
+            return ((p1[2] + 0) > (p2[2] + 0))
+        }
         /"tag_name":/ {
             t = $0
             sub(/.*"tag_name":[[:space:]]*"/, "", t)
             sub(/".*/, "", t)
-            gsub(/[v]/, "", t)
+            sub(/^v/, "", t)
             cur_tag = t
             is_pre = 0
             is_draft = 0
@@ -515,7 +391,7 @@ if [ -n "$RELEASES_LIST_JSON" ] && ! echo "$RELEASES_LIST_JSON" | grep -q '"mess
             sub(/".*/, "", u)
 
             if (cur_tag != "" && !is_draft && u ~ "\\." ext "$") {
-                if (chan == "release" && is_pre) next
+                if (chan == "release" && (is_pre || index(cur_tag, "-") > 0)) next
 
                 u_low = tolower(u)
                 score = 0
@@ -550,32 +426,23 @@ if [ -n "$RELEASES_LIST_JSON" ] && ! echo "$RELEASES_LIST_JSON" | grep -q '"mess
         }
         END {
             if (n > 0) {
-                for (i = 1; i <= n; i++) {
-                    for (j = i + 1; j <= n; j++) {
-                        split(tags[i], a, "[-.]")
-                        split(tags[j], b, "[-.]")
-                        swap = 0
-                        for (k = 1; k <= 4; k++) {
-                            va = a[k] + 0; vb = b[k] + 0
-                            if (vb > va) { swap = 1; break }
-                            if (va > vb) { break }
-                        }
-                        if (swap) { t = tags[i]; tags[i] = tags[j]; tags[j] = t }
-                    }
+                best = tags[1]
+                for (i = 2; i <= n; i++) {
+                    if (ver_gt(tags[i], best)) best = tags[i]
                 }
-                print tags[1] "|" url[tags[1]]
+                print best "|" url[best]
             }
         }
     ')
 fi
 
-# Fallback с правильным именем архитектурного пакета
+# Fallback при недоступности GitHub API
 if [ -z "$PARSED_DATA" ]; then
-    printf "${Y}[!] Превышен лимит запросов GitHub API. Используется fallback на актуальный релиз...${N}\n"
-    CHEBUR_CLEAN_VER="0.0.8.49-beta.5"
+    printf "${Y}[!] Не удалось получить список с GitHub API. Используется fallback на актуальный релиз...${N}\n"
+    CHEBUR_CLEAN_VER="0.0.8.49-beta.12"
     if [ "$PKG_MANAGER" = "apk" ]; then
-        CHEBUR_PKG_NAME="luci-app-cheburnet-0.0.8_p49-r1.${TARGET_ARCH}.apk"
-        [ "$TARGET_ARCH" = "aarch64" ] && CHEBUR_PKG_NAME="luci-app-cheburnet-0.0.8_p49-r1.aarch64_cortex-a53.apk"
+        CHEBUR_PKG_NAME="luci-app-cheburnet_${CHEBUR_CLEAN_VER}_${TARGET_ARCH}.apk"
+        [ "$TARGET_ARCH" = "aarch64" ] && CHEBUR_PKG_NAME="luci-app-cheburnet_${CHEBUR_CLEAN_VER}_aarch64_cortex-a53.apk"
     else
         CHEBUR_PKG_NAME="luci-app-cheburnet_${CHEBUR_CLEAN_VER}_${TARGET_ARCH}.ipk"
         [ "$TARGET_ARCH" = "aarch64" ] && CHEBUR_PKG_NAME="luci-app-cheburnet_${CHEBUR_CLEAN_VER}_aarch64_cortex-a53.ipk"
@@ -587,13 +454,13 @@ else
 fi
 
 CHEBUR_LATEST_TAG="v${CHEBUR_CLEAN_VER}"
-printf "  Целевой релиз Chebur.NET (%s): ${Y}%s${N}\n" "$SELECTED_CHANNEL" "$CHEBUR_LATEST_TAG"
+printf "  Последний релиз Chebur.NET (%s): ${Y}%s${N}\n" "$SELECTED_CHANNEL" "$CHEBUR_LATEST_TAG"
 
 NEED_UPDATE_CHEBUR="1"
 if [ -n "$CURRENT_CHEBUR_VER" ] && [ "$CURRENT_CHEBUR_VER" = "$CHEBUR_CLEAN_VER" ]; then
-    printf "${G}[✓] Chebur.NET уже установлен с версией %s.${N}\n" "$CHEBUR_CLEAN_VER"
-    printf "${C}[>] Переустановить пакет заново? [y/N]: ${N}"
-    read_input 20
+    printf "${G}[✓] Chebur.NET уже обновлён до последней версии %s.${N}\n" "$CHEBUR_CLEAN_VER"
+    printf "${C}[>] Переустановить пакет принудительно? [y/N]: ${N}"
+    read_input 15
     case "$READ_VALUE" in
         y|Y|д|Д) NEED_UPDATE_CHEBUR="1" ;;
         *) NEED_UPDATE_CHEBUR="0" ;;
@@ -601,57 +468,57 @@ if [ -n "$CURRENT_CHEBUR_VER" ] && [ "$CURRENT_CHEBUR_VER" = "$CHEBUR_CLEAN_VER"
 fi
 
 if [ "$NEED_UPDATE_CHEBUR" = "1" ]; then
+    PKG_DST="$WORK_DIR/$(basename "$CHEBUR_URL")"
     printf "${C}[*] Скачивание %s...${N}\n" "$(basename "$CHEBUR_URL")"
-    $DOWNLOAD "/tmp/cheburnet.${PKG_EXT}" "$CHEBUR_URL" || fail "Сбой при скачивании пакета Chebur.NET по ссылке $CHEBUR_URL"
+    $DOWNLOAD "$PKG_DST" "$CHEBUR_URL" || fail "Сбой при скачивании пакета Chebur.NET по ссылке $CHEBUR_URL"
+    [ -s "$PKG_DST" ] || fail "Скачанный пакет Chebur.NET пуст."
 
     stop_cheburnet_service
 
     if [ -f "/etc/config/cheburnet" ]; then
-        cp -f "/etc/config/cheburnet" "/tmp/cheburnet_config_backup"
+        cp -f "/etc/config/cheburnet" "$WORK_DIR/cheburnet_config_backup"
     fi
 
     printf "${C}[*] Установка пакета Chebur.NET...${N}\n"
     if [ "$PKG_MANAGER" = "apk" ]; then
-        if ! apk add --allow-untrusted --force-overwrite "/tmp/cheburnet.apk" 2>/dev/null; then
-            printf "${Y}[!] Обход валидации пакета через распаковку архива...${N}\n"
-            (tar -xzf /tmp/cheburnet.apk -C / 2>/dev/null || (dd if=/tmp/cheburnet.apk bs=1024 skip=1 2>/dev/null | tar -xzf - -C /))
+        if ! apk add --allow-untrusted --force-overwrite "$PKG_DST" 2>/dev/null; then
+            printf "${Y}[!] Установка через прямую распаковку apk...${N}\n"
+            (tar -xzf "$PKG_DST" -C / 2>/dev/null || (dd if="$PKG_DST" bs=1024 skip=1 2>/dev/null | tar -xzf - -C /))
         fi
-        rm -f /tmp/cheburnet.apk /.PKGINFO /.pre-install /.post-install 2>/dev/null || true
+        rm -f /.PKGINFO /.pre-install /.post-install 2>/dev/null || true
     else
-        opkg install "/tmp/cheburnet.ipk" --force-reinstall
-        rm -f "/tmp/cheburnet.ipk"
+        opkg install "$PKG_DST" --force-reinstall || fail "Ошибка установки пакета Chebur.NET через opkg"
     fi
 
-    if [ -f "/tmp/cheburnet_config_backup" ]; then
-        mv -f "/tmp/cheburnet_config_backup" "/etc/config/cheburnet"
+    if [ -f "$WORK_DIR/cheburnet_config_backup" ]; then
+        mv -f "$WORK_DIR/cheburnet_config_backup" "/etc/config/cheburnet"
     fi
 fi
 
-# 10. Фиксация выбранного канала в UCI
+# 8. Фиксация выбранного канала в UCI
 if command -v uci >/dev/null 2>&1 && [ -f "/etc/config/cheburnet" ]; then
     uci -q set cheburnet.main.update_channel="$SELECTED_CHANNEL" || true
     uci -q commit cheburnet || true
 fi
 
-# 11. Финализация прав, каталогов и запуск службы
+# 9. Финализация прав, очистка кэша LuCI и запуск службы
 mkdir -p /var/etc/cheburnet /var/run/cheburnet
 [ -f /usr/bin/cheburnetd ] && chmod 755 /usr/bin/cheburnetd
 [ -f /etc/init.d/cheburnet ] && chmod 755 /etc/init.d/cheburnet
 
-rm -rf /tmp/luci-indexcache /tmp/luci-modulecache/ "$WORK_DIR"
-
-if [ "$DNS_BACKED_UP" = "1" ]; then
-    [ -f "/tmp/resolv.conf.bak" ] && mv -f "/tmp/resolv.conf.bak" "/tmp/resolv.conf" 2>/dev/null || true
-    [ -f "/tmp/resolv.conf.auto.bak" ] && mv -f "/tmp/resolv.conf.auto.bak" "/tmp/resolv.conf.auto" 2>/dev/null || true
-fi
+rm -rf /tmp/luci-indexcache* /tmp/luci-modulecache/* "$WORK_DIR"
+restore_dns
 
 /etc/init.d/cheburnet enable >/dev/null 2>&1 || true
 /etc/init.d/cheburnet restart >/dev/null 2>&1 || true
 SERVICE_STOPPED="0"
 
+INSTALLED_CHEBUR_NOW=$(cheburnetd show_version 2>/dev/null | awk '{print $NF}' || echo "$CHEBUR_LATEST_TAG")
+
 printf "\n${G}====================================================${N}\n"
-printf "${G}  Chebur.NET и ядро успешно настроены!              ${N}\n"
+printf "${G}  Chebur.NET и podkop-engine готовы к работе!       ${N}\n"
 printf "  Канал обновлений:  ${Y}%s${N}\n" "$SELECTED_CHANNEL"
+printf "  Версия Chebur.NET: ${Y}%s${N}\n" "$INSTALLED_CHEBUR_NOW"
 printf "  Версия ядра:       ${Y}%s${N}\n" "$("${DEST_FILE}" version 2>/dev/null | head -n 1 || echo "установлен")"
 printf "  Служба:            ${Y}cheburnet (active/running)${N}\n"
 printf "  Веб-интерфейс:     ${Y}LuCI -> Службы -> Chebur.NET${N}\n"

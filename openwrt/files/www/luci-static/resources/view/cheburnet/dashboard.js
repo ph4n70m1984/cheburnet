@@ -1034,10 +1034,13 @@ return view.extend({
         o.description = _('Формат ввода: <code>Имя|URL|[direct|proxy]</code> (например: <code>antizapret|https://example.com/rule.srs|direct</code>).');
         o.placeholder = 'my_list|https://example.com/rule.srs|direct';
 
-        o = s.taboption('routing_rules', form.DynamicList, 'rulesets', _('Списки сервисов по умолчанию'));
-        constants.categories.forEach(function(cat) {
-            o.value(cat.tag, cat.tag + ' — ' + cat.title);
-        });
+        o = constants.createRulesetsOption(
+            s,
+            'rulesets',
+            _('Списки сервисов по умолчанию'),
+            _('Выберите категории сервисов (поиск по названию, тегу или ключевым словам).')
+        );
+        o.tab = 'routing_rules';
 
         o = s.taboption('routing_rules', form.TextValue, 'custom_domains', _('Список доменов'));
         setupMultiLineOption(o, 'example.com\nsub.domain.org\n*.google.com');
@@ -1326,10 +1329,7 @@ return view.extend({
         o = routeSec.option(form.Value, 'name', _('Имя секции'));
         o.editable = true;
 
-        o = routeSec.option(form.DynamicList, 'rulesets', _('Списки'));
-        constants.categories.forEach(function(cat) {
-            o.value(cat.tag, cat.tag + ' — ' + cat.title);
-        });
+        o = constants.createRulesetsOption(routeSec, 'rulesets', _('Списки'));
         o.editable = true;
 
         o = routeSec.option(form.ListValue, 'outbound', _('Сервер выхода'));
