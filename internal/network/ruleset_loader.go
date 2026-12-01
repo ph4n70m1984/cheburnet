@@ -21,6 +21,7 @@ const (
 	TempDownloadDir       = "/tmp"
 	DownloadTimeout       = 30 * time.Second
 	MaxRawRulesetDownload = 15 << 20 // 15 MiB лимит для сырого списка правил
+	TachyonSubnetsBaseURL = "https://raw.githubusercontent.com/Dushnilin/tachyon-lists/main/release/subnets"
 )
 
 type CompressedRulesetLoader struct {
@@ -42,7 +43,39 @@ func NewCompressedRulesetLoader() *CompressedRulesetLoader {
 
 func HasCIDRSubnets(rulesetName string) bool {
 	switch strings.ToLower(strings.TrimSpace(rulesetName)) {
-	case "telegram", "discord", "meta", "twitter":
+	case "telegram",
+		"discord",
+		"discord_voice",
+		"meta",
+		"twitter",
+		"zoom_teams",
+		"google_meet",
+		"netflix",
+		"games_all",
+		"callofduty",
+		"origin",
+		"playstation",
+		"pubg",
+		"roblox",
+		"cs2_dota2",
+		"cloudflare",
+		"cloudfront",
+		"fastly",
+		"hetzner",
+		"ovh",
+		"digitalocean",
+		"doh_dot_dns",
+		"vps_clouds",
+		"tor",
+		"ru_whitelist",
+		"ru_domains",
+		"ru_blocked",
+		"ru_blocked_all",
+		"antifilter",
+		"refilter",
+		"et_spamhaus_block",
+		"hagezi_tif_ip_block",
+		"botnet_attackers_ip_block":
 		return true
 	default:
 		return false
@@ -96,21 +129,14 @@ func (l *CompressedRulesetLoader) UpdateRuleset(rulesetName string) error {
 
 func (l *CompressedRulesetLoader) normalizeName(name string) string {
 	clean := strings.ToLower(strings.TrimSpace(name))
-	switch clean {
-	case "google-ai", "google_ai":
-		return "google_ai"
-	case "russia-inside", "russia_inside":
-		return "russia_inside"
-	default:
-		return clean
-	}
+	clean = strings.ReplaceAll(clean, "-", "_")
+	return clean
 }
 
 func (l *CompressedRulesetLoader) downloadAndCompressAtomic(rulesetName, targetGz string) error {
 	candidates := []string{
-		fmt.Sprintf("https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Subnets/IPv4/%s.txt", rulesetName),
-		fmt.Sprintf("https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Subnets/IPv4/%s.lst", rulesetName),
-		fmt.Sprintf("https://raw.githubusercontent.com/itdoginfo/allow-domains/main/Subnets/IPv4/%s.txt", strings.ToUpper(rulesetName)),
+		fmt.Sprintf("%s/ipv4/%s.lst", TachyonSubnetsBaseURL, rulesetName),
+		fmt.Sprintf("%s/%s.lst", TachyonSubnetsBaseURL, rulesetName),
 	}
 
 	var resp *http.Response

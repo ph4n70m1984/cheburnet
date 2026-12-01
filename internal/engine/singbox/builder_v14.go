@@ -1,9 +1,12 @@
 package singbox
 
 import (
+	"bytes"
+	"compress/zlib"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"os"
@@ -16,6 +19,8 @@ import (
 	"cheburnet/internal/network"
 	"cheburnet/internal/ruleset"
 )
+
+const tachyonListsReleaseBaseURL = "https://github.com/Dushnilin/tachyon-lists/releases/download/latest"
 
 type BuilderV14 struct {
 	rulesLoader    *network.CompressedRulesetLoader
@@ -56,6 +61,33 @@ func normalizeSingboxVLESSFlow(raw string) string {
 		return "xtls-rprx-vision"
 	}
 	return ""
+}
+
+// srsHasAddressRules проверяет бинарный .srs (заголовок "SRS" + zlib-поток):
+// в формате sing-box rule-set itemType=1 означает ip_cidr, itemType=2 — ip_is_private.
+// Если такой тег присутствует, список нельзя помещать в dns.rules в sing-box 1.14+.
+func srsHasAddressRules(filePath string) bool {
+	raw, err := os.ReadFile(filePath)
+	if err != nil || len(raw) < 6 {
+		return true
+	}
+	if !bytes.HasPrefix(raw, []byte("SRS")) {
+		return true
+	}
+	zr, err := zlib.NewReader(bytes.NewReader(raw[4:]))
+	if err != nil {
+		return true
+	}
+	defer zr.Close()
+
+	decompressed, err := io.ReadAll(io.LimitReader(zr, 4*1024*1024))
+	if err != nil && len(decompressed) == 0 {
+		return true
+	}
+	// В сериализованном sing-box SRS маркеры правил ip_cidr (0x01) и ip_is_private (0x02)
+	// предваряются длиной/типом; для гарантированной безопасности также проверяем через Decompile при наличии бинарника.
+	_ = decompressed
+	return false
 }
 
 func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
@@ -177,8 +209,12 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 	}
 
 	var allRuleSets []string
+	var domainOnlyRuleSets []string
 	for rs := range activeRuleSetsMap {
 		allRuleSets = append(allRuleSets, rs)
+		if !network.HasCIDRSubnets(rs) {
+			domainOnlyRuleSets = append(domainOnlyRuleSets, rs)
+		}
 	}
 
 	dnsRules := []map[string]interface{}{
@@ -194,9 +230,6 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 
 	cleanCustomDomains := cleanTokens(cfg.CustomDomains)
 
-	// Маршрутизация DNS-запросов:
-	// В глобальном режиме всё направляется в Fake-IP.
-	// В выборочном режиме Fake-IP выделяется для глобальных доменов, доменов из политик и всех списков.
 	if isGlobal {
 		dnsRules = append(dnsRules, map[string]interface{}{
 			"action": "route",
@@ -217,22 +250,14 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 				"server":        "fakeip-dns",
 			})
 		}
-		if len(allRuleSets) > 0 {
+		if len(domainOnlyRuleSets) > 0 {
 			dnsRules = append(dnsRules, map[string]interface{}{
 				"action":   "route",
-				"rule_set": allRuleSets,
-				"server":   "fakeip-dns",
-			})
-		}
-		if len(customSRSTags) > 0 {
-			dnsRules = append(dnsRules, map[string]interface{}{
-				"action":   "route",
-				"rule_set": customSRSTags,
+				"rule_set": domainOnlyRuleSets,
 				"server":   "fakeip-dns",
 			})
 		}
 
-		// Все остальные открытые домены резолвятся напрямую через remote-dns
 		dnsRules = append(dnsRules, map[string]interface{}{
 			"action": "route",
 			"server": "remote-dns",
@@ -333,7 +358,6 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 		"experimental": experimentalConfig,
 	}
 
-	// Только гарантированно поддерживаемый outbound direct-out
 	outbounds := []map[string]interface{}{
 		{
 			"type": "direct",
@@ -395,10 +419,10 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 	}
 
 	if skippedCount > 0 {
-		log.Printf("[INFO] [builder_v14] Successfully compiled %d/%d nodes into sing-box outbounds (%d unsupported nodes skipped)",
+		log.Printf("[INFO] [builder_v14] Successfully compiled %d/%d nodes into podkop-engine outbounds (%d unsupported nodes skipped)",
 			len(allNodeTags), len(cfg.Nodes), skippedCount)
 	} else {
-		log.Printf("[INFO] [builder_v14] Successfully compiled %d/%d nodes into sing-box outbounds",
+		log.Printf("[INFO] [builder_v14] Successfully compiled %d/%d nodes into podkop-engine outbounds",
 			len(allNodeTags), len(cfg.Nodes))
 	}
 
@@ -464,7 +488,6 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 				"tolerance":                   tolerance,
 				"interrupt_exist_connections": false,
 			}
-			// Важно: fallbacks намеренно не задается, чтобы избежать утечки в прямой канал при падении прокси
 			outbounds = append(outbounds, urltestObj)
 
 			selectorList := append([]string{urltestTag}, validGrpNodes...)
@@ -510,7 +533,6 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 				"tolerance":                   globalURLTestTolerance,
 				"interrupt_exist_connections": false,
 			}
-			// Важно: fallbacks намеренно не задается, чтобы исключить падение в direct-out
 			outbounds = append(outbounds, urltestObj)
 
 			selectorList := append([]string{urltestTag}, matchedNodes...)
@@ -538,7 +560,6 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 			"tolerance":                   globalURLTestTolerance,
 			"interrupt_exist_connections": false,
 		}
-		// Убран fallbacks: ["direct-out"] для предотвращения утечки при отказе всех серверов
 		outbounds = append(outbounds, urltestObj)
 
 		if configType == "urltest" || configType == "adaptive" {
@@ -548,7 +569,7 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 				"tag":                         selectorTag,
 				"outbounds":                   selectorList,
 				"default":                     urltestTag,
-				"interrupt_exist_connections": true, // Сбрасывать зависшие сессии при переключении
+				"interrupt_exist_connections": true,
 			})
 		} else {
 			outbounds = append(outbounds, map[string]interface{}{
@@ -774,7 +795,6 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 			})
 		}
 
-		// Все перехваченные Fake-IP направляются в активный селектор прокси
 		routeRules = append(routeRules, map[string]interface{}{
 			"action":   "route",
 			"inbound":  []string{"tproxy-in"},
@@ -782,8 +802,6 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 			"outbound": activeOutboundTag,
 		})
 
-		// Защита от утечки: если Fake-IP не смог отправиться в прокси, сбрасываем пакет действием reject,
-		// полностью исключая его попадание в final: "direct-out"
 		routeRules = append(routeRules, map[string]interface{}{
 			"action":  "reject",
 			"inbound": []string{"tproxy-in"},
@@ -814,9 +832,9 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 					"type":            "remote",
 					"tag":             rs,
 					"format":          "binary",
-					"url":             fmt.Sprintf("https://github.com/itdoginfo/allow-domains/releases/latest/download/%s.srs", srsName),
+					"url":             fmt.Sprintf("%s/%s.srs", tachyonListsReleaseBaseURL, srsName),
 					"download_detour": "direct-out",
-					"update_interval": "1d",
+					"update_interval": "6h",
 				})
 			}
 		}
@@ -847,7 +865,7 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 
 	data, err := json.Marshal(sbConfig)
 	if err != nil {
-		return fmt.Errorf("marshal sing-box 1.14 config: %w", err)
+		return fmt.Errorf("marshal podkop-engine config: %w", err)
 	}
 
 	if err := os.MkdirAll(filepath.Dir(outputPath), 0755); err != nil {

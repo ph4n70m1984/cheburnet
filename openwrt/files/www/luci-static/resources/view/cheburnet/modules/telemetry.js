@@ -112,9 +112,14 @@ return baseclass.extend({
                     statusEl.style.color = 'var(--cb-ok-text)';
                 }
                 var countEl = document.getElementById('total-nodes');
-                if (countEl) {
-                    if (data.total_nodes !== undefined) countEl.textContent = data.total_nodes;
-                    else if (data.nodes_count !== undefined) countEl.textContent = data.nodes_count;
+                var visibleBadge = document.getElementById('cb-nodes-visible-count');
+                var rawCount = (data.total_nodes !== undefined) ? data.total_nodes : data.nodes_count;
+                if (rawCount !== undefined) {
+                    var cleanCount = Math.max(0, parseInt(rawCount, 10) - (rawCount > 0 ? 0 : 0));
+                    if (countEl) countEl.textContent = String(cleanCount);
+                    if (visibleBadge && (!visibleBadge.textContent || visibleBadge.textContent === '0')) {
+                        visibleBadge.textContent = String(cleanCount);
+                    }
                 }
                 var ipEl = document.getElementById('outbound-ip');
                 if (ipEl && data.outbound_ip) ipEl.textContent = data.outbound_ip;
@@ -138,9 +143,9 @@ return baseclass.extend({
         window.cheburActiveNodeTag = '';
 
         var isSyncingDelays = false;
-        var syncIntervalId = null;
-        var diagPollIntervalId = null;
-        var statusPollIntervalId = null;
+        var currentFilterMode = 'all';
+        var currentSearchQuery = '';
+        var sortByLatencyAsc = false;
 
         function getAuthHeaders(customHeaders) {
             var headers = customHeaders || {};
@@ -149,6 +154,57 @@ return baseclass.extend({
                 headers['X-API-Token'] = apiToken;
             }
             return headers;
+        }
+
+        function applyNodesFilterAndSort() {
+            var listEl = document.getElementById('chebur-nodes-list');
+            var countBadge = document.getElementById('cb-nodes-visible-count');
+            if (!listEl) return;
+
+            var items = Array.prototype.slice.call(listEl.querySelectorAll('.cb-node-item'));
+            var q = currentSearchQuery.trim().toLowerCase();
+
+            if (sortByLatencyAsc) {
+                items.sort(function(a, b) {
+                    var la = parseInt(a.getAttribute('data-latency') || '999999', 10);
+                    var lb = parseInt(b.getAttribute('data-latency') || '999999', 10);
+                    if (la !== lb) return la - lb;
+                    return parseInt(a.getAttribute('data-idx') || '0', 10) - parseInt(b.getAttribute('data-idx') || '0', 10);
+                });
+            } else {
+                items.sort(function(a, b) {
+                    return parseInt(a.getAttribute('data-idx') || '0', 10) - parseInt(b.getAttribute('data-idx') || '0', 10);
+                });
+            }
+
+            var visible = 0;
+            var total = items.length;
+
+            items.forEach(function(item) {
+                listEl.appendChild(item);
+                var searchHaystack = (item.getAttribute('data-search') || '').toLowerCase();
+                var subName = item.getAttribute('data-sub') || '';
+                var isOnline = item.getAttribute('data-online') === '1';
+
+                var matchesSearch = (!q || searchHaystack.indexOf(q) !== -1);
+                var matchesMode = true;
+                if (currentFilterMode === 'online') {
+                    matchesMode = isOnline;
+                } else if (currentFilterMode.indexOf('sub:') === 0) {
+                    matchesMode = (subName === currentFilterMode.slice(4));
+                }
+
+                if (matchesSearch && matchesMode) {
+                    item.style.display = '';
+                    visible++;
+                } else {
+                    item.style.display = 'none';
+                }
+            });
+
+            if (countBadge) {
+                countBadge.textContent = (visible === total) ? String(total) : (visible + ' / ' + total);
+            }
         }
 
         function updateBannerContent() {
@@ -170,7 +226,7 @@ return baseclass.extend({
                 banner.style.background = 'var(--cb-ok-bg)';
                 banner.style.border = '1px solid var(--cb-ok-border)';
                 banner.style.color = 'var(--cb-ok-text)';
-                content.innerHTML = '● ' + _('Все системы работают штатно &middot; Проверено показателей: ') + '<strong>' + (snap.total_checks || 15) + '</strong>';
+                content.innerHTML = '● ' + _('Все системы работают штатно &middot; Проверок: ') + '<strong>' + (snap.total_checks || 15) + '</strong>';
                 var container = document.getElementById('diag-problems-container');
                 if (container) container.innerHTML = '';
                 return;
@@ -344,6 +400,17 @@ return baseclass.extend({
                         }
                     }
 
+                    var cardProto = document.getElementById('active-server-proto');
+                    if (cardProto) {
+                        var activeTag = (proxyGroup && proxyGroup.now === 'auto') ? autoCurrentBest : (proxyGroup ? proxyGroup.now : '');
+                        var subMatch = activeTag ? activeTag.match(/^\[([^\]]+)\]/) : null;
+                        var groupLabel = subMatch ? (_('Подписка: ') + subMatch[1]) : _('Пул: основной');
+                        var modeLabel = (proxyGroup && (proxyGroup.now === 'auto' || proxyGroup.now === 'AUTO'))
+                            ? _('Режим: Автовыбор (URLTest)')
+                            : _('Режим: Ручной выбор');
+                        cardProto.textContent = modeLabel + ' · ' + groupLabel;
+                    }
+
                     var autoDelay = 0;
                     if (autoCurrentBest && data.proxies[autoCurrentBest]) {
                         var bestInfo = data.proxies[autoCurrentBest];
@@ -363,6 +430,10 @@ return baseclass.extend({
                         var delay = (info.history && info.history.length > 0) ? (info.history[info.history.length - 1].delay || 0) : 0;
                         nodesModule.updateNodeUI(tag, delay);
                     });
+
+                    if (currentFilterMode === 'online' || sortByLatencyAsc) {
+                        applyNodesFilterAndSort();
+                    }
                 })
                 .catch(function() {})
                 .finally(function() { isSyncingDelays = false; });
@@ -381,9 +452,6 @@ return baseclass.extend({
                     if (chBadge && data.update_channel) {
                         chBadge.innerHTML = self.getChannelBadge(data.update_channel);
                     }
-                    var countEl = document.getElementById('total-nodes');
-                    if (countEl && data.total_nodes !== undefined) countEl.textContent = data.total_nodes;
-                    else if (countEl && data.nodes_count !== undefined) countEl.textContent = data.nodes_count;
                     var ipEl = document.getElementById('outbound-ip');
                     if (ipEl && data.outbound_ip) ipEl.textContent = data.outbound_ip;
 
@@ -449,12 +517,12 @@ return baseclass.extend({
 
         var diagBanner = E('div', {
             'id': 'diag-banner',
-            'style': 'margin-bottom: 15px; padding: 12px 16px; border-radius: 6px; background: var(--cb-ok-bg); border: 1px solid var(--cb-ok-border); color: var(--cb-ok-text); display: flex; align-items: center; justify-content: space-between;'
+            'style': 'margin-bottom: 12px; padding: 9px 12px; border-radius: 8px; background: var(--cb-ok-bg); border: 1px solid var(--cb-ok-border); color: var(--cb-ok-text); display: flex; align-items: center; justify-content: space-between; gap: 8px;'
         }, [
-            E('div', { 'id': 'diag-banner-content', 'style': 'font-size: 13px; font-weight: 500;' }, '● ' + _('Проверка диагностических показателей...')),
+            E('div', { 'id': 'diag-banner-content', 'style': 'font-size: 12.5px; font-weight: 600;' }, '● ' + _('Проверка диагностических показателей...')),
             E('button', {
                 'class': 'btn cbi-button-neutral',
-                'style': 'font-size: 11px; margin: 0; padding: 2px 10px;',
+                'style': 'font-size: 11px; margin: 0; padding: 2px 9px; white-space: nowrap;',
                 'click': function(e) {
                     e.preventDefault();
                     fetchDiagnosticsOnce();
@@ -464,17 +532,17 @@ return baseclass.extend({
 
         var problemsContainer = E('div', {
             'id': 'diag-problems-container',
-            'style': 'margin-bottom: 15px; display: flex; flex-direction: column; gap: 8px;'
+            'style': 'margin-bottom: 12px; display: flex; flex-direction: column; gap: 8px;'
         });
 
         var updateBanner = E('div', {
             'id': 'update-notification-banner',
-            'style': 'display: none; align-items: center; justify-content: space-between; margin-bottom: 15px; padding: 12px 16px; border-radius: 6px; background: var(--cb-warn-bg); border: 1px solid var(--cb-warn-border); color: var(--cb-warn-text);'
+            'style': 'display: none; align-items: center; justify-content: space-between; gap: 10px; margin-bottom: 12px; padding: 10px 14px; border-radius: 8px; background: var(--cb-warn-bg); border: 1px solid var(--cb-warn-border); color: var(--cb-warn-text);'
         }, [
-            E('span', { 'id': 'update-banner-text', 'style': 'font-size: 13px; font-weight: 600;' }, ''),
+            E('span', { 'id': 'update-banner-text', 'style': 'font-size: 12.5px; font-weight: 600;' }, ''),
             E('button', {
                 'class': 'btn cbi-button-action',
-                'style': 'font-size: 12px; margin: 0; padding: 4px 12px;',
+                'style': 'font-size: 12px; margin: 0; padding: 4px 12px; white-space: nowrap;',
                 'click': function(e) {
                     e.preventDefault();
                     updateBanner.style.display = 'none';
@@ -487,67 +555,156 @@ return baseclass.extend({
 
         var activeServerCard = E('div', {
             'id': 'active-server-card',
-            'style': 'margin-bottom: 12px; padding: 12px 16px; border-radius: 6px; background: var(--cb-card-active-bg); border: 1px solid var(--cb-card-active-border); display: flex; justify-content: space-between; align-items: center; gap: 15px;'
+            'class': 'cb-active-card'
         }, [
-            E('div', { 'style': 'display: flex; flex-direction: column; gap: 4px;' }, [
-                E('div', { 'style': 'display: flex; align-items: center; gap: 8px;' }, [
-                    E('span', { 'style': 'font-size: 11px; text-transform: uppercase; font-weight: bold; color: var(--cb-text-accent); background: var(--cb-badge-bg); border: 1px solid var(--cb-border); padding: 2px 6px; border-radius: 4px;' }, _('АКТИВНЫЙ СЕРВЕР')),
-                    E('span', { 'id': 'active-server-name', 'style': 'font-weight: bold; font-size: 14px; color: var(--cb-text-main);' }, _('Определение...'))
+            E('div', { 'class': 'cb-active-left' }, [
+                E('div', { 'class': 'cb-active-top' }, [
+                    E('span', { 'class': 'cb-active-pill' }, _('АКТИВЕН')),
+                    E('span', { 'id': 'active-server-name', 'class': 'cb-active-name' }, _('Определение...'))
                 ]),
-                E('span', { 'id': 'active-server-proto', 'style': 'font-size: 12px; color: var(--cb-text-muted); font-weight: 500;' }, '')
+                E('span', { 'id': 'active-server-proto', 'class': 'cb-active-sub' }, _('Ожидание телеметрии ядра...'))
             ]),
-            E('div', { 'style': 'display: flex; align-items: center; gap: 12px;' }, [
-                E('span', { 'id': 'active-server-lat', 'style': 'font-size: 13px; font-weight: bold; color: var(--cb-warn-text); font-family: monospace;' }, '--- ms'),
-                E('span', { 'id': 'active-server-badge', 'style': 'font-size: 12px; font-weight: bold; color: var(--cb-ok-text);' }, '● ' + _('Онлайн'))
+            E('div', { 'class': 'cb-active-right' }, [
+                E('span', { 'id': 'active-server-lat', 'style': 'font-size: 13px; font-weight: 700; color: var(--cb-warn-text); font-family: monospace;' }, '--- ms'),
+                E('span', { 'id': 'active-server-badge', 'style': 'font-size: 12px; font-weight: 700; color: var(--cb-ok-text);' }, '● ' + _('Онлайн'))
             ])
         ]);
 
-        var table = E('table', { 'class': 'table', 'id': 'chebur-nodes-table', 'style': 'width: 100%; border-collapse: collapse;' }, [
-            E('tr', { 'class': 'tr table-titles', 'style': 'background: var(--cb-bg-surface);' }, [
-                E('th', { 'class': 'th', 'style': 'padding: 8px; color: var(--cb-text-muted); border-bottom: 1px solid var(--cb-border);' }, _('Сервер / Тег')),
-                E('th', { 'class': 'th', 'style': 'padding: 8px; color: var(--cb-text-muted); border-bottom: 1px solid var(--cb-border);' }, _('Задержка')),
-                E('th', { 'class': 'th', 'style': 'padding: 8px; color: var(--cb-text-muted); border-bottom: 1px solid var(--cb-border);' }, _('Статус'))
+        var autoSelectCard = E('div', {
+            'id': 'node-row-auto',
+            'class': 'cb-auto-card',
+            'style': 'display: none;',
+            'click': function() {
+                nodesModule.selectProxyNode('auto', syncClashDelays);
+            }
+        }, [
+            E('div', { 'class': 'cb-node-main' }, [
+                E('div', { 'class': 'cb-node-title-wrap' }, [
+                    E('span', { 'class': 'cb-node-title', 'style': 'color: var(--cb-text-accent);' }, '⚡ ' + _('Автовыбор сервера (URLTest)'))
+                ]),
+                E('div', { 'class': 'cb-node-meta' }, [
+                    E('span', {}, _('Автоматический выбор узла с наименьшей задержкой')),
+                    E('span', { 'id': 'node-status-auto' }, '● ' + _('Ожидание'))
+                ])
             ]),
-            E('tr', { 'class': 'tr', 'id': 'loading-row' }, [
-                E('td', { 'class': 'td', 'colspan': '3', 'style': 'padding: 12px; color: var(--cb-text-muted);' }, _('Загрузка списка серверов...'))
-            ])
+            E('div', { 'id': 'node-lat-auto', 'class': 'cb-node-lat' }, '--- ms')
+        ]);
+
+        var searchInput = E('input', {
+            'type': 'search',
+            'class': 'cb-nodes-search',
+            'placeholder': _('Поиск по имени или протоколу...'),
+            'input': function(e) {
+                currentSearchQuery = e.target.value || '';
+                applyNodesFilterAndSort();
+            },
+            'keydown': function(e) {
+                if (e.key === 'Escape') {
+                    e.target.value = '';
+                    currentSearchQuery = '';
+                    applyNodesFilterAndSort();
+                }
+            }
+        });
+
+        var sortBtn = E('button', {
+            'type': 'button',
+            'class': 'cb-pill',
+            'title': _('Сортировать по задержке'),
+            'click': function() {
+                sortByLatencyAsc = !sortByLatencyAsc;
+                sortBtn.classList.toggle('active', sortByLatencyAsc);
+                sortBtn.textContent = sortByLatencyAsc ? _('Пинг ↑') : _('Пинг ⇅');
+                applyNodesFilterAndSort();
+            }
+        }, _('Пинг ⇅'));
+
+        var pillsContainer = E('div', { 'class': 'cb-filter-pills' });
+
+        function renderFilterPills(subNames) {
+            pillsContainer.innerHTML = '';
+
+            var makePill = function(label, mode, isDefaultActive) {
+                var btn = E('button', {
+                    'type': 'button',
+                    'class': 'cb-pill' + (isDefaultActive ? ' active' : ''),
+                    'click': function() {
+                        currentFilterMode = mode;
+                        Array.prototype.forEach.call(pillsContainer.querySelectorAll('.cb-pill[data-filter]'), function(p) {
+                            p.classList.remove('active');
+                        });
+                        btn.classList.add('active');
+                        applyNodesFilterAndSort();
+                    }
+                }, label);
+                btn.setAttribute('data-filter', mode);
+                return btn;
+            };
+
+            pillsContainer.appendChild(makePill(_('Все'), 'all', true));
+            pillsContainer.appendChild(makePill(_('Онлайн'), 'online', false));
+
+            subNames.forEach(function(sub) {
+                pillsContainer.appendChild(makePill(sub, 'sub:' + sub, false));
+            });
+
+            pillsContainer.appendChild(sortBtn);
+        }
+
+        renderFilterPills([]);
+
+        var nodesToolbar = E('div', { 'class': 'cb-nodes-toolbar' }, [
+            searchInput,
+            pillsContainer
+        ]);
+
+        var nodesList = E('div', {
+            'id': 'chebur-nodes-list',
+            'class': 'cb-node-list'
+        }, [
+            E('div', { 'style': 'padding: 12px; text-align: center; color: var(--cb-text-muted); font-size: 12.5px;' }, _('Загрузка списка серверов...'))
         ]);
 
         var nodesDetails = E('details', {
             'class': 'cbi-section cb-details',
-            'style': 'margin-bottom: 18px;'
+            'style': 'margin-bottom: 14px;'
         }, [
-            E('summary', {
-                'style': 'font-size: 13px; font-weight: bold; padding: 6px 8px; display: flex; justify-content: space-between; align-items: center;'
-            }, [
-                E('span', {}, _('Все доступные серверы и переключение')),
-                E('span', { 'style': 'font-size: 11px; font-weight: normal; color: var(--cb-text-muted);' }, _('(нажмите, чтобы развернуть)'))
+            E('summary', {}, [
+                E('div', { 'style': 'display: flex; align-items: center; gap: 8px;' }, [
+                    E('span', {}, _('Все доступные серверы и переключение')),
+                    E('span', {
+                        'id': 'cb-nodes-visible-count',
+                        'style': 'font-size: 11px; padding: 1px 7px; border-radius: 10px; background: var(--cb-badge-bg); border: 1px solid var(--cb-border); color: var(--cb-text-muted); font-weight: 600;'
+                    }, '0')
+                ])
             ]),
-            E('div', { 'style': 'margin-top: 10px; overflow-x: auto;' }, [table])
+            E('div', { 'style': 'margin-top: 8px;' }, [
+                autoSelectCard,
+                nodesToolbar,
+                nodesList
+            ])
         ]);
-
-        var badgeStyle = 'background: var(--cb-badge-bg); border: 1px solid var(--cb-badge-border); border-radius: 6px; padding: 8px 16px; min-width: 170px; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex: 1;';
 
         var viewContainer = E('div', { 'class': 'cbi-section' }, [
             diagBanner,
             problemsContainer,
             updateBanner,
-            E('div', { 'style': 'display: flex; gap: 12px; margin-bottom: 15px; flex-wrap: wrap;' }, [
-                E('div', { 'style': badgeStyle }, [
-                    E('span', { 'style': 'color: var(--cb-text-muted); font-size: 13px;' }, _('Демон:')),
-                    E('span', { 'id': 'daemon-status', 'style': 'color: var(--cb-text-muted); font-weight: bold; font-size: 13px;' }, '● ' + _('Проверка...'))
+            E('div', { 'class': 'cb-kpi-grid' }, [
+                E('div', { 'class': 'cb-kpi-card' }, [
+                    E('span', { 'class': 'cb-kpi-label' }, _('Демон:')),
+                    E('span', { 'id': 'daemon-status', 'class': 'cb-kpi-value', 'style': 'color: var(--cb-text-muted);' }, '● ' + _('Проверка...'))
                 ]),
-                E('div', { 'style': badgeStyle }, [
-                    E('span', { 'style': 'color: var(--cb-text-muted); font-size: 13px;' }, _('Канал:')),
-                    E('span', { 'id': 'update-channel-badge' }, this.getChannelBadge('release'))
+                E('div', { 'class': 'cb-kpi-card' }, [
+                    E('span', { 'class': 'cb-kpi-label' }, _('Канал:')),
+                    E('span', { 'id': 'update-channel-badge', 'class': 'cb-kpi-value' }, this.getChannelBadge('release'))
                 ]),
-                E('div', { 'style': badgeStyle }, [
-                    E('span', { 'style': 'color: var(--cb-text-muted); font-size: 13px;' }, _('IP:')),
-                    E('span', { 'id': 'outbound-ip', 'style': 'color: var(--cb-text-accent); font-weight: bold; font-family: monospace; font-size: 13px;' }, _('Определение...'))
+                E('div', { 'class': 'cb-kpi-card' }, [
+                    E('span', { 'class': 'cb-kpi-label' }, _('IP:')),
+                    E('span', { 'id': 'outbound-ip', 'class': 'cb-kpi-value', 'style': 'color: var(--cb-text-accent); font-family: monospace;' }, _('Определение...'))
                 ]),
-                E('div', { 'style': badgeStyle }, [
-                    E('span', { 'style': 'color: var(--cb-text-muted); font-size: 13px;' }, _('Серверов:')),
-                    E('span', { 'id': 'total-nodes', 'style': 'color: var(--cb-text-main); font-weight: bold; font-size: 14px;' }, '0')
+                E('div', { 'class': 'cb-kpi-card' }, [
+                    E('span', { 'class': 'cb-kpi-label' }, _('Серверов:')),
+                    E('span', { 'id': 'total-nodes', 'class': 'cb-kpi-value', 'style': 'color: var(--cb-text-main);' }, '0')
                 ])
             ]),
             activeServerCard,
@@ -556,7 +713,7 @@ return baseclass.extend({
 
         setTimeout(function() {
             var host = window.location.hostname;
-            var tbl = document.getElementById('chebur-nodes-table');
+            var listEl = document.getElementById('chebur-nodes-list');
 
             fetch('http://' + host + ':8088/api/v1/nodes', {
                 headers: getAuthHeaders()
@@ -565,48 +722,66 @@ return baseclass.extend({
             .then(function(nodes) {
                 if (!nodes || nodes.length === 0) return;
 
-                var countEl = document.getElementById('total-nodes');
-                if (countEl) countEl.textContent = nodes.length;
-
-                while (tbl.rows.length > 1) tbl.deleteRow(1);
+                listEl.innerHTML = '';
+                var realNodesCount = 0;
+                var subSet = {};
 
                 nodes.forEach(function(node) {
-                    var row = tbl.insertRow(-1);
-                    row.className = 'tr';
-                    row.id = 'node-row-' + node.tag;
-                    row.style.cursor = 'pointer';
-                    row.style.borderBottom = '1px solid var(--cb-border)';
-                    row.onclick = function() {
-                        nodesModule.selectProxyNode(node.tag, syncClashDelays);
-                    };
-
-                    var cellTag = row.insertCell(0);
-                    cellTag.className = 'td';
-                    cellTag.style.padding = '8px';
+                    if (!node || !node.tag) return;
                     if (node.tag === 'auto') {
-                        cellTag.innerHTML = '<strong style="color:var(--cb-text-accent);">⚡ ' + _('Автовыбор сервера') + '</strong> <span class="node-proto-label" style="color:var(--cb-text-muted); font-size: 0.85em;">(urltest)</span>';
-                    } else {
-                        cellTag.innerHTML = '<strong style="color:var(--cb-text-main);">' + node.tag + '</strong> <span class="node-proto-label" style="color:var(--cb-text-muted); font-size: 0.85em;">(' + node.protocol + ')</span>';
+                        autoSelectCard.style.display = 'flex';
+                        return;
                     }
 
-                    var cellLat = row.insertCell(1);
-                    cellLat.className = 'td';
-                    cellLat.id = 'node-lat-' + node.tag;
-                    cellLat.style.padding = '8px';
-                    cellLat.style.fontWeight = 'bold';
-                    cellLat.style.fontFamily = 'monospace';
-                    cellLat.style.color = 'var(--cb-text-main)';
-                    cellLat.textContent = node.latency > 0 ? (node.latency + ' ms') : _('Опрос...');
+                    var idx = realNodesCount++;
+                    var subMatch = node.tag.match(/^\[([^\]]+)\]/);
+                    var subName = subMatch ? subMatch[1] : '';
+                    if (subName) {
+                        subSet[subName] = true;
+                    }
 
-                    var cellStatus = row.insertCell(2);
-                    cellStatus.className = 'td';
-                    cellStatus.id = 'node-status-' + node.tag;
-                    cellStatus.style.padding = '8px';
-                    cellStatus.innerHTML = (node.latency > 0)
-                        ? '<span style="color: var(--cb-ok-text); font-weight: bold;">● ' + _('Доступен') + '</span>'
-                        : '<span style="color: var(--cb-warn-text); font-weight: bold;">● ' + _('Ожидание') + '</span>';
+                    var latText = node.latency > 0 ? (node.latency + ' ms') : _('Опрос...');
+                    var statusHTML = (node.latency > 0)
+                        ? '<span style="color: var(--cb-ok-text); font-weight: 600;">● ' + _('Доступен') + '</span>'
+                        : '<span style="color: var(--cb-warn-text); font-weight: 600;">● ' + _('Ожидание') + '</span>';
+
+                    var item = E('div', {
+                        'id': 'node-row-' + node.tag,
+                        'class': 'cb-node-item',
+                        'data-idx': String(idx),
+                        'data-tag': node.tag,
+                        'data-sub': subName,
+                        'data-search': node.tag + ' ' + (node.protocol || ''),
+                        'data-latency': node.latency > 0 ? String(node.latency) : '999999',
+                        'data-online': node.latency > 0 ? '1' : '0',
+                        'click': function() {
+                            nodesModule.selectProxyNode(node.tag, syncClashDelays);
+                        }
+                    }, [
+                        E('div', { 'class': 'cb-node-main' }, [
+                            E('div', { 'class': 'cb-node-title-wrap' }, [
+                                E('span', { 'class': 'cb-node-title' }, node.tag)
+                            ]),
+                            E('div', { 'class': 'cb-node-meta' }, [
+                                E('span', { 'class': 'node-proto-label' }, (node.protocol || 'proxy').toUpperCase()),
+                                E('span', {}, '·'),
+                                E('span', { 'id': 'node-status-' + node.tag, 'innerHTML': statusHTML })
+                            ])
+                        ]),
+                        E('div', {
+                            'id': 'node-lat-' + node.tag,
+                            'class': 'cb-node-lat'
+                        }, latText)
+                    ]);
+
+                    listEl.appendChild(item);
                 });
 
+                var countEl = document.getElementById('total-nodes');
+                if (countEl) countEl.textContent = String(realNodesCount);
+
+                renderFilterPills(Object.keys(subSet));
+                applyNodesFilterAndSort();
                 setTimeout(syncClashDelays, 400);
             })
             .catch(function() {});
@@ -616,9 +791,9 @@ return baseclass.extend({
             checkUpdatesOnce();
             connectWebSocket();
 
-            syncIntervalId = setInterval(syncClashDelays, 4000);
-            statusPollIntervalId = setInterval(syncRealtimeStatus, 5000);
-            diagPollIntervalId = setInterval(fetchDiagnosticsOnce, 4000);
+            setInterval(syncClashDelays, 4000);
+            setInterval(syncRealtimeStatus, 5000);
+            setInterval(fetchDiagnosticsOnce, 4000);
         }, 250);
 
         return viewContainer;

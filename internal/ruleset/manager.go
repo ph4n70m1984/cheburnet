@@ -22,6 +22,7 @@ const (
 	RulesetDir             = "/etc/cheburnet/rulesets"
 	BackupDir              = "/etc/cheburnet/rulesets_backup"
 	maxRulesetDownloadSize = 25 * 1024 * 1024 // 25 МБ лимит
+	tachyonReleaseBaseURL  = "https://github.com/Dushnilin/tachyon-lists/releases/download/latest"
 )
 
 type DiagnosticReporter interface {
@@ -50,14 +51,8 @@ func NewManager(diag DiagnosticReporter, socksPort int) *Manager {
 
 func MapToSRSName(name string) string {
 	clean := strings.ToLower(strings.TrimSpace(name))
-	switch clean {
-	case "google-ai", "google_ai":
-		return "google_ai"
-	case "russia-inside", "russia_inside":
-		return "russia_inside"
-	default:
-		return clean
-	}
+	clean = strings.ReplaceAll(clean, "-", "_")
+	return clean
 }
 
 func (m *Manager) FetchSystemRuleSet(ruleSetName string) (string, error) {
@@ -66,7 +61,7 @@ func (m *Manager) FetchSystemRuleSet(ruleSetName string) (string, error) {
 		return "", fmt.Errorf("empty ruleset name")
 	}
 
-	rawURL := fmt.Sprintf("https://github.com/itdoginfo/allow-domains/releases/latest/download/%s.srs", srsName)
+	rawURL := fmt.Sprintf("%s/%s.srs", tachyonReleaseBaseURL, srsName)
 	hash := fmt.Sprintf("%x", sha256.Sum256([]byte(rawURL)))[:12]
 	hashedFileName := fmt.Sprintf("srs_%s.srs", hash)
 	hashedPath := filepath.Join(RulesetDir, hashedFileName)

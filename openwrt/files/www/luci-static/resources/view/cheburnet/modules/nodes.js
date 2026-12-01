@@ -18,55 +18,50 @@ return baseclass.extend({
                 : selectedTag;
         }
 
-        var rows = document.querySelectorAll('#chebur-nodes-table tr[id^="node-row-"]');
+        var rows = document.querySelectorAll('#chebur-nodes-list .cb-node-item, #node-row-auto');
         rows.forEach(function(r) {
-            r.style.background = '';
-            r.style.boxShadow = '';
+            r.classList.remove('is-active');
             var badge = r.querySelector('.active-node-badge');
             if (badge) badge.remove();
         });
 
         var activeRow = document.getElementById(targetRowId);
         if (activeRow) {
-            activeRow.style.background = 'rgba(56, 189, 248, 0.12)';
-            activeRow.style.boxShadow = 'inset 3px 0 0 0 #38bdf8';
+            activeRow.classList.add('is-active');
 
-            var tagCell = activeRow.cells[0];
-            if (tagCell && !tagCell.querySelector('.active-node-badge')) {
+            var titleWrap = activeRow.querySelector('.cb-node-title-wrap');
+            if (titleWrap && !titleWrap.querySelector('.active-node-badge')) {
                 var badge = E('span', {
-                    'class': 'active-node-badge',
-                    'style': 'margin-left: 8px; font-size: 10px; font-weight: bold; padding: 2px 6px; border-radius: 4px; background: #0284c7; color: #ffffff;'
+                    'class': 'active-node-badge'
                 }, _('АКТИВЕН'));
-                tagCell.appendChild(badge);
-            }
-
-            var protoSpan = activeRow.querySelector('.node-proto-label');
-            var cardProto = document.getElementById('active-server-proto');
-            if (cardProto) {
-                cardProto.textContent = isAuto
-                    ? (subResolvedTag ? ('Динамический выбор: ' + subResolvedTag) : 'urltest')
-                    : (protoSpan ? protoSpan.textContent : '');
+                titleWrap.appendChild(badge);
             }
         }
     },
 
     updateNodeUI: function(tag, latency) {
+        var rowEl = document.getElementById('node-row-' + tag);
         var latEl = document.getElementById('node-lat-' + tag);
         var statusEl = document.getElementById('node-status-' + tag);
         if (!latEl || !statusEl) return;
 
+        if (rowEl) {
+            rowEl.setAttribute('data-latency', latency > 0 ? String(latency) : '999999');
+            rowEl.setAttribute('data-online', latency > 0 ? '1' : '0');
+        }
+
         if (latency > 0) {
             latEl.textContent = latency + ' ms';
-            var color = '#4ade80';
-            if (latency >= 450) color = '#f87171';
-            else if (latency >= 200) color = '#fb923c';
+            var color = 'var(--cb-ok-text)';
+            if (latency >= 450) color = 'var(--cb-err-text)';
+            else if (latency >= 200) color = 'var(--cb-warn-text)';
 
             latEl.style.color = color;
-            statusEl.innerHTML = '<span style="color: #4ade80; font-weight: bold;">● Доступен</span>';
+            statusEl.innerHTML = '<span style="color: var(--cb-ok-text); font-weight: 600;">● ' + _('Доступен') + '</span>';
         } else {
             latEl.textContent = 'Timeout';
-            latEl.style.color = '#71717a';
-            statusEl.innerHTML = '<span style="color: #f87171; font-weight: bold;">● Офлайн</span>';
+            latEl.style.color = 'var(--cb-text-muted)';
+            statusEl.innerHTML = '<span style="color: var(--cb-err-text); font-weight: 600;">● ' + _('Офлайн') + '</span>';
         }
 
         if (tag === window.cheburActiveNodeTag || (window.cheburActiveNodeTag === 'auto' && tag === 'auto')) {
@@ -74,14 +69,14 @@ return baseclass.extend({
             var cardBadge = document.getElementById('active-server-badge');
             if (cardLat) {
                 cardLat.textContent = latency > 0 ? (latency + ' ms') : 'Timeout';
-                var actColor = '#4ade80';
-                if (latency >= 450) actColor = '#f87171';
-                else if (latency >= 200) actColor = '#fb923c';
+                var actColor = 'var(--cb-ok-text)';
+                if (latency >= 450) actColor = 'var(--cb-err-text)';
+                else if (latency >= 200) actColor = 'var(--cb-warn-text)';
                 cardLat.style.color = actColor;
             }
             if (cardBadge) {
-                cardBadge.innerHTML = latency > 0 ? '● Доступен' : '● Офлайн';
-                cardBadge.style.color = latency > 0 ? '#4ade80' : '#f87171';
+                cardBadge.textContent = latency > 0 ? ('● ' + _('Доступен')) : ('● ' + _('Офлайн'));
+                cardBadge.style.color = latency > 0 ? 'var(--cb-ok-text)' : 'var(--cb-err-text)';
             }
         }
     },
