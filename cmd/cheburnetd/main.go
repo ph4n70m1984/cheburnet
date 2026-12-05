@@ -1133,7 +1133,7 @@ func (a *App) reloadActiveEngineLocked(ctx context.Context) error {
 				if nodes, fetchErr := a.subWorker.FetchNodes(ctx, sub); fetchErr == nil && len(nodes) > 0 {
 					refreshed = append(refreshed, nodes...)
 				} else {
-					prefix := fmt.Sprintf("[%s] ", strings.TrimSpace(sub.Name))
+					prefix := fmt.Sprintf("[%s]", strings.TrimSpace(sub.Name))
 					for _, oldNode := range previousConfig.Nodes {
 						if sub.Name != "" && strings.HasPrefix(oldNode.Tag, prefix) {
 							refreshed = append(refreshed, oldNode)
@@ -1240,6 +1240,10 @@ func (a *App) reloadActiveEngineLocked(ctx context.Context) error {
 		}
 
 		return fmt.Errorf("nftables setup failed: %w (rollback executed)", err)
+	}
+
+	if candidate.DNSPort != previousConfig.DNSPort {
+		_ = network.ConfigureDnsmasq(candidate.DNSPort)
 	}
 
 	if _, err := a.state.Commit(&candidate, false); err != nil {

@@ -1,12 +1,10 @@
 package engine
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -143,61 +141,6 @@ func (s *SingBoxEngine) RestartProcess(ctx context.Context, configPath string) e
 	return s.Start(context.Background(), configPath)
 }
 
-// Reload применяет обновлённый файл конфигурации без остановки процесса через Clash API или SIGHUP.
-func (s *SingBoxEngine) Reload(ctx context.Context, configPath string) error {
-	s.mu.Lock()
-	if s.isTransitioning {
-		s.mu.Unlock()
-		return ErrEngineBusy
-	}
-	pid, alive := s.isRunningLocked()
-	var secret string
-	if s.cfg != nil {
-		secret = strings.TrimSpace(s.cfg.ClashAPISecret)
-	}
-	s.mu.Unlock()
-
-	if !alive {
-		return fmt.Errorf("podkop-engine process is not running")
-	}
-
-	payload, err := json.Marshal(map[string]string{
-		"path": configPath,
-	})
-	if err == nil {
-		reqCtx, cancel := context.WithTimeout(ctx, 4*time.Second)
-		defer cancel()
-
-		req, reqErr := http.NewRequestWithContext(reqCtx, http.MethodPut, "http://127.0.0.1:9090/configs?force=true", bytes.NewReader(payload))
-		if reqErr == nil {
-			req.Header.Set("Content-Type", "application/json")
-			if secret != "" {
-				req.Header.Set("Authorization", "Bearer "+secret)
-			}
-
-			resp, doErr := s.client.Do(req)
-			if doErr == nil {
-				bodyBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-				_ = resp.Body.Close()
-
-				if resp.StatusCode == http.StatusNoContent || resp.StatusCode == http.StatusOK {
-					log.Printf("[podkop-engine] Hot-reloaded config via Clash API (pid=%d, path=%s)", pid, configPath)
-					return nil
-				}
-				log.Printf("[podkop-engine] Clash API reload returned status %d (%s), trying SIGHUP...",
-					resp.StatusCode, strings.TrimSpace(string(bodyBytes)))
-			}
-		}
-	}
-
-	if sigErr := syscall.Kill(pid, syscall.SIGHUP); sigErr != nil {
-		return fmt.Errorf("SIGHUP reload failed for pid %d: %w", pid, sigErr)
-	}
-
-	log.Printf("[podkop-engine] Sent SIGHUP hot-reload signal to pid %d", pid)
-	return nil
-}
-
 func killPIDSafely(pid int, expectedConfig string) {
 	if pid <= 1 {
 		return
@@ -271,6 +214,10 @@ func (s *SingBoxEngine) Start(ctx context.Context, configPath string) error {
 	if err := newCmd.Start(); err != nil {
 		return fmt.Errorf("failed to start podkop-engine: %w", err)
 	}
+
+	go func(c *exec.Cmd) {
+		_ = c.Wait()
+	}(newCmd)
 
 	s.mu.Lock()
 	s.cmd = newCmd

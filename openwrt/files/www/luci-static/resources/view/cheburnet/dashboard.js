@@ -14,28 +14,34 @@
 
 return view.extend({
     load: function() {
+        var host = window.location.hostname;
         return Promise.all([
             network.getHostHints(),
-            uci.load('cheburnet')
-        ]).then(function(results) {
-            var host = window.location.hostname;
-            return fetch('http://' + host + ':8088/api/v1/status')
+            uci.load('cheburnet'),
+            fetch('http://' + host + ':8088/api/v1/status')
                 .then(function(r) { return r.ok ? r.json() : {}; })
                 .catch(function() { return {}; })
-                .then(function(statusData) {
-                    return [results[0], results[1], statusData];
-                });
-        });
+        ]);
     },
 
     render: function(data) {
         var hosts = (data && data[0]) ? data[0] : {};
         var daemonStatus = (data && data[2]) ? data[2] : {};
+
+        var currentVer = daemonStatus.version || uci.get('cheburnet', 'main', 'version') || '';
+        var urlParams = new URLSearchParams(window.location.search);
+        if (currentVer && urlParams.get('v') !== currentVer) {
+            urlParams.set('v', currentVer);
+            window.location.replace(window.location.pathname + '?' + urlParams.toString());
+            return E('div', { 'style': 'padding: 16px;' }, _('Обновление интерфейса до версии ') + currentVer + '...');
+        }
+
         var hasPublicSub = !!(daemonStatus.features && daemonStatus.features.public_sub);
         var hasAdaptiveProbe = !!(daemonStatus.features && daemonStatus.features.adaptive_probe);
 
         var m = new form.Map('cheburnet', _('Chebur.NET'),
             _('Управление прозрачным проксированием трафика на базе podkop-engine'));
+        this.formMap = m;
 
         var styleId = 'cheburnet-theme-vars';
         if (!document.getElementById(styleId)) {
@@ -48,7 +54,7 @@ return view.extend({
                     --cb-border: #cbd5e1;
                     --cb-text-main: #0f172a;
                     --cb-text-muted: #475569;
-                    --cb-text-accent: #5c5c5c;
+                    --cb-text-accent: #0284c7;
 
                     --cb-badge-bg: #f1f5f9;
                     --cb-badge-border: #cbd5e1;
@@ -77,15 +83,15 @@ return view.extend({
                 body.dark,
                 body.dark-mode,
                 body[class*="dark"] {
-                    --cb-bg-card: #222222 !important;
-                    --cb-bg-surface: #323232 !important;
+                    --cb-bg-card: #1e2022 !important;
+                    --cb-bg-surface: #2a2d30 !important;
                     --cb-border: rgba(255, 255, 255, 0.12) !important;
                     --cb-text-main: #f8fafc !important;
                     --cb-text-muted: #94a3b8 !important;
-                    --cb-text-accent: #a6aaaf !important;
+                    --cb-text-accent: #38bdf8 !important;
 
                     --cb-badge-bg: rgba(255, 255, 255, 0.06) !important;
-                    --cb-badge-border: rgba(255, 255, 255, 0.15) !important;
+                    --cb-badge-border: rgba(255, 255, 255, 0.14) !important;
                     --cb-badge-text: #cbd5e1 !important;
 
                     --cb-ok-bg: rgba(74, 222, 128, 0.12) !important;
@@ -105,6 +111,73 @@ return view.extend({
                     --cb-table-hover: rgba(255, 255, 255, 0.05) !important;
                 }
 
+                .cb-nav-bar {
+                    display: flex;
+                    align-items: center;
+                    gap: 4px;
+                    padding: 4px;
+                    margin: 10px 0 14px 0;
+                    background: var(--cb-bg-surface);
+                    border: 1px solid var(--cb-border);
+                    border-radius: 10px;
+                    overflow-x: auto;
+                    -webkit-overflow-scrolling: touch;
+                    scrollbar-width: none;
+                }
+                .cb-nav-bar::-webkit-scrollbar {
+                    display: none;
+                }
+                .cb-nav-btn {
+                    flex: 1;
+                    min-width: max-content;
+                    display: inline-flex;
+                    align-items: center;
+                    justify-content: center;
+                    gap: 6px;
+                    padding: 7px 14px;
+                    border: 1px solid transparent;
+                    border-radius: 7px;
+                    background: transparent;
+                    color: var(--cb-text-muted);
+                    font-size: 13px;
+                    font-weight: 600;
+                    cursor: pointer;
+                    transition: all 0.16s ease;
+                    white-space: nowrap;
+                }
+                .cb-nav-btn:hover {
+                    color: var(--cb-text-main);
+                    background: var(--cb-table-hover);
+                }
+                .cb-nav-btn.is-active {
+                    background: var(--cb-bg-card);
+                    color: var(--cb-text-main);
+                    border-color: var(--cb-border);
+                    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+                }
+
+                .cb-section-card {
+                    border: 1px solid var(--cb-border) !important;
+                    border-radius: 10px !important;
+                    background: var(--cb-bg-card) !important;
+                    padding: 14px 16px !important;
+                    margin-top: 12px !important;
+                    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04) !important;
+                }
+                .cb-section-card > h2,
+                .cb-section-card > h3,
+                .cb-section-card > .cbi-section-title {
+                    font-size: 14.5px !important;
+                    font-weight: 700 !important;
+                    color: var(--cb-text-main) !important;
+                    margin: 0 0 12px 0 !important;
+                    padding-bottom: 8px !important;
+                    border-bottom: 1px solid var(--cb-border) !important;
+                }
+                .cb-section-hidden {
+                    display: none !important;
+                }
+
                 .cb-control-panel {
                     display: flex;
                     flex-direction: row;
@@ -112,12 +185,12 @@ return view.extend({
                     justify-content: space-between;
                     flex-wrap: wrap;
                     gap: 10px;
-                    margin: 12px 0;
+                    margin: 0 0 12px 0;
                     padding: 12px 14px;
                     border: 1px solid var(--cb-border);
-                    border-radius: 8px;
+                    border-radius: 10px;
                     background: var(--cb-bg-card);
-                    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.05);
+                    box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
                 }
                 .cb-control-title {
                     font-weight: 700;
@@ -138,11 +211,11 @@ return view.extend({
                     justify-content: center;
                     gap: 6px;
                     padding: 6px 12px;
-                    border-radius: 6px;
+                    border-radius: 7px;
                     font-size: 12.5px;
                     font-weight: 600;
                     cursor: pointer;
-                    transition: all 0.18s ease;
+                    transition: all 0.16s ease;
                     border: 1px solid transparent;
                     text-decoration: none;
                     white-space: nowrap;
@@ -154,7 +227,6 @@ return view.extend({
                 }
                 .cb-btn-start:hover {
                     filter: brightness(1.06);
-                    transform: translateY(-1px);
                 }
                 .cb-btn-stop {
                     background: var(--cb-err-bg);
@@ -163,7 +235,6 @@ return view.extend({
                 }
                 .cb-btn-stop:hover {
                     filter: brightness(1.06);
-                    transform: translateY(-1px);
                 }
                 .cb-btn-restart {
                     background: var(--cb-badge-bg);
@@ -173,7 +244,6 @@ return view.extend({
                 .cb-btn-restart:hover {
                     background: var(--cb-card-active-bg);
                     border-color: var(--cb-card-active-border);
-                    transform: translateY(-1px);
                 }
 
                 .cb-kpi-grid {
@@ -185,7 +255,7 @@ return view.extend({
                 .cb-kpi-card {
                     background: var(--cb-badge-bg);
                     border: 1px solid var(--cb-badge-border);
-                    border-radius: 7px;
+                    border-radius: 8px;
                     padding: 8px 12px;
                     display: flex;
                     align-items: center;
@@ -266,17 +336,14 @@ return view.extend({
                     white-space: nowrap;
                 }
 
-                .cb-details,
-                .cb-accordion {
+                .cb-details {
                     border: 1px solid var(--cb-border) !important;
                     border-radius: 8px !important;
                     background: var(--cb-bg-card) !important;
                     padding: 8px 12px !important;
                     margin-top: 10px !important;
-                    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.04) !important;
                 }
-                .cb-details > summary,
-                .cb-accordion > summary {
+                .cb-details > summary {
                     color: var(--cb-text-main) !important;
                     cursor: pointer !important;
                     user-select: none !important;
@@ -290,20 +357,17 @@ return view.extend({
                     justify-content: space-between !important;
                     gap: 8px !important;
                 }
-                .cb-details > summary::-webkit-details-marker,
-                .cb-accordion > summary::-webkit-details-marker {
+                .cb-details > summary::-webkit-details-marker {
                     display: none !important;
                 }
-                .cb-details > summary::after,
-                .cb-accordion > summary::after {
+                .cb-details > summary::after {
                     content: '▸';
                     font-size: 13px;
                     color: var(--cb-text-muted);
                     transition: transform 0.18s ease;
                     flex-shrink: 0;
                 }
-                .cb-details[open] > summary::after,
-                .cb-accordion[open] > summary::after {
+                .cb-details[open] > summary::after {
                     transform: rotate(90deg);
                 }
 
@@ -447,7 +511,7 @@ return view.extend({
                     flex-shrink: 0;
                 }
 
-                .cb-accordion .cbi-tabmenu {
+                .cb-section-card .cbi-tabmenu {
                     display: flex !important;
                     flex-wrap: nowrap !important;
                     overflow-x: auto !important;
@@ -457,34 +521,34 @@ return view.extend({
                     border-bottom: 1px solid var(--cb-border) !important;
                     margin-bottom: 14px !important;
                 }
-                .cb-accordion .cbi-tabmenu::-webkit-scrollbar {
+                .cb-section-card .cbi-tabmenu::-webkit-scrollbar {
                     display: none;
                 }
-                .cb-accordion .cbi-tabmenu > li {
+                .cb-section-card .cbi-tabmenu > li {
                     flex-shrink: 0 !important;
                     white-space: nowrap !important;
                 }
-                .cb-accordion .cbi-tabmenu > li > a {
+                .cb-section-card .cbi-tabmenu > li > a {
                     color: var(--cb-text-muted) !important;
                     padding: 6px 10px !important;
                     font-size: 12.5px !important;
                 }
-                .cb-accordion .cbi-tabmenu > li.cbi-tab > a {
+                .cb-section-card .cbi-tabmenu > li.cbi-tab > a {
                     color: var(--cb-text-accent) !important;
                     font-weight: 700 !important;
                     border-bottom: 2px solid var(--cb-text-accent) !important;
                 }
-                .cb-accordion input[type="text"],
-                .cb-accordion input[type="password"],
-                .cb-accordion select,
-                .cb-accordion textarea,
-                .cb-accordion .cbi-dynlist {
+                .cb-section-card input[type="text"],
+                .cb-section-card input[type="password"],
+                .cb-section-card select,
+                .cb-section-card textarea,
+                .cb-section-card .cbi-dynlist {
                     background-color: var(--cb-bg-surface) !important;
                     border: 1px solid var(--cb-border) !important;
                     color: var(--cb-text-main) !important;
-                    border-radius: 4px !important;
+                    border-radius: 5px !important;
                 }
-                .cb-accordion .cbi-dynlist > .item {
+                .cb-section-card .cbi-dynlist > .item {
                     background: var(--cb-badge-bg) !important;
                     border: 1px solid var(--cb-badge-border) !important;
                     color: var(--cb-text-main) !important;
@@ -502,6 +566,14 @@ return view.extend({
                 }
 
                 @media (max-width: 640px) {
+                    .cb-nav-bar {
+                        gap: 2px;
+                        padding: 3px;
+                    }
+                    .cb-nav-btn {
+                        padding: 6px 8px;
+                        font-size: 11.5px;
+                    }
                     .cb-kpi-grid {
                         grid-template-columns: repeat(2, minmax(0, 1fr));
                     }
@@ -729,7 +801,6 @@ return view.extend({
                         }
                     })
                     .catch(function() {
-                        // Во время бесшовного self-exec (50-100 мс) запрос может кратковременно прерваться — продолжаем опрос
                     });
                 }, 2000);
             })
@@ -837,6 +908,8 @@ return view.extend({
             }
         };
 
+        var uciGroups = uci.sections('cheburnet', 'node_group') || [];
+
         // --- 1. СЕКЦИЯ СТАТУСА, ТЕЛЕМЕТРИИ И DOMAIN LEARNING ---
         var statusSec = m.section(form.NamedSection, 'telemetry', 'cheburnet', _('Состояние, диагностика и телеметрия'));
         statusSec.anonymous = true;
@@ -937,6 +1010,7 @@ return view.extend({
 
         o = s.taboption('general', form.Flag, 'auto_hwid', _('Автоматический HWID (MAC-bound)'));
         o.default = '1';
+        o.rmempty = false;
 
         o = s.taboption('general', form.Value, 'custom_hwid', _('Глобальный кастомный HWID (опционально)'));
         o.depends('auto_hwid', '0');
@@ -991,15 +1065,24 @@ return view.extend({
         o.value('general', _('Обычные (Экономия трафика / День)'));
         o.value('lte', _('LTE / Белые списки (Ночь / Блокировки)'));
         o.value('game', _('Игровые (Низкий RTT)'));
+        var knownActiveGroups = { 'auto': true, 'general': true, 'lte': true, 'game': true };
+        uciGroups.forEach(function(g) {
+            if (g.name && !knownActiveGroups[g.name]) {
+                o.value(g.name, _('Группа: ') + g.name);
+                knownActiveGroups[g.name] = true;
+            }
+        });
         o.default = 'auto';
 
         o = s.taboption('sentinel', form.Flag, 'auto_fallback_lte', _('Аварийный переход на LTE при глушении (Sentinel)'));
         o.description = _('Двухканальное зондирование: автоматически переключает маршрут на серверы белых списков (LTE), когда внешний интернет блокируют.');
         o.default = '1';
+        o.rmempty = false;
 
         o = s.taboption('sentinel', form.Flag, 'schedule_lte_enabled', _('Переключение на LTE по расписанию'));
         o.description = _('Принудительно переключает на LTE-группу в заданный промежуток времени (например, при ночных глушениях). Переход по расписанию срабатывает мгновенно.');
         o.default = '0';
+        o.rmempty = false;
 
         o = s.taboption('sentinel', form.Value, 'schedule_lte_start', _('Время начала LTE (ЧЧ:ММ)'));
         o.depends('schedule_lte_enabled', '1');
@@ -1076,6 +1159,7 @@ return view.extend({
             o = s.taboption('public_sub', form.Flag, 'public_sub_enabled', _('Включить публичный сервер подписки'));
             o.description = _('Запускает изолированный HTTP-сервер на выделенном порту для мобильных клиентов (Happ, v2rayNG, Clash).');
             o.default = '0';
+            o.rmempty = false;
 
             o = s.taboption('public_sub', form.Value, 'public_sub_port', _('Порт сервера подписки'));
             o.depends('public_sub_enabled', '1');
@@ -1168,55 +1252,24 @@ return view.extend({
         o = s.taboption('updates', form.Flag, 'auto_update', _('Автоматическое обновление'));
         o.description = _('Фоновая периодическая проверка доступных релизов на GitHub и в opkg/apk.');
         o.default = '0';
+        o.rmempty = false;
 
-        // --- 3. СЕКЦИЯ ГРУПП КЛАССИФИКАЦИИ СЕРВЕРОВ (NODE GROUPS + MULTI-WAN) ---
-        var groupSec = m.section(form.GridSection, 'node_group', _('Группы серверов и Multi-WAN (Node Groups)'));
-        groupSec.anonymous = true;
-        groupSec.addremove = true;
-        groupSec.sortable = true;
-
-        o = groupSec.option(form.Flag, 'enabled', _('Вкл'));
-        o.default = '1';
-        o.editable = true;
-
-        o = groupSec.option(form.Value, 'name', _('Имя группы'));
-        o.placeholder = 'lte / game / stream';
-        o.validate = function(section_id, value) {
-            if (!value || !/^[a-z0-9_-]{1,32}$/.test(value)) {
-                return _('Имя группы должно содержать от 1 до 32 символов (строчные латинские буквы, цифры, тире или подчёркивание)');
-            }
-            return true;
-        };
-        o.editable = true;
-
-        o = groupSec.option(form.Value, 'priority', _('Приоритет'));
-        o.datatype = 'integer';
-        o.default = '50';
-        o.editable = true;
-
-        o = groupSec.option(form.Value, 'bind_interface', _('Интерфейс выхода (Multi-WAN)'));
-        o.placeholder = 'wwan0 / eth1 / wan';
-        o.editable = true;
-        o.description = _('Имя физического сетевого интерфейса Linux для отправки туннелей этой группы (Policy Routing / Dual-WAN).');
-
-        o = groupSec.option(form.DynamicList, 'regex', _('Регулярные выражения (RegExp)'));
-        o.placeholder = '(?i)(lte|white|ru-direct)';
-        o.editable = true;
-
-        // --- 4. СЕКЦИЯ ПОДПИСОК ---
-        var subSec = m.section(form.GridSection, 'subscription', _('Таблица ссылок подписок'));
+        // --- 3. СЕКЦИЯ ПОДПИСОК ---
+        var subSec = m.section(form.GridSection, 'subscription', _('Подписки (провайдеры)'));
         subSec.anonymous = true;
         subSec.addremove = true;
         subSec.sortable = true;
 
         o = subSec.option(form.Flag, 'enabled', _('Вкл'));
         o.default = '1';
+        o.rmempty = false;
         o.editable = true;
 
-        o = subSec.option(form.Value, 'name', _('Наименование провайдера'));
+        o = subSec.option(form.Value, 'name', _('Наименование'));
+        o.rmempty = false;
         o.editable = true;
 
-        o = subSec.option(form.ListValue, 'update_interval', _('Интервал автообновления'));
+        o = subSec.option(form.ListValue, 'update_interval', _('Обновление'));
         o.value('1h', _('Каждый час (1 ч)'));
         o.value('3h', _('Каждые 3 часа (3 ч)'));
         o.value('6h', _('Каждые 6 часов (6 ч)'));
@@ -1251,17 +1304,87 @@ return view.extend({
         o = subSec.option(form.Value, 'hwid', _('HWID (опционально)'));
         o.modalonly = true;
 
-        // --- 5. СЕКЦИЯ ПОЛИТИК УСТРОЙСТВ (MULTI-OUTBOUND CLIENT POLICIES) ---
-        var clientSec = m.section(form.GridSection, 'client_rule', _('Политики для устройств (Client Policy)'));
+        // --- 4. СЕКЦИЯ МАРШРУТИЗАЦИИ СЕРВИСОВ ---
+        var routeSec = m.section(form.GridSection, 'route_policy', _('Правила маршрутизации (Route Policies)'));
+        routeSec.anonymous = true;
+        routeSec.addremove = true;
+        routeSec.sortable = true;
+
+        o = routeSec.option(form.Flag, 'enabled', _('Вкл'));
+        o.default = '1';
+        o.rmempty = false;
+        o.editable = true;
+
+        o = routeSec.option(form.Value, 'name', _('Имя правила'));
+        o.rmempty = false;
+        o.editable = true;
+
+        o = constants.createRulesetsOption(routeSec, 'rulesets', _('Списки'));
+        o.editable = true;
+
+        o = routeSec.option(form.ListValue, 'outbound', _('Сервер / группа выхода'));
+        o.value('PROXY', _('PROXY / AUTO'));
+        o.value('direct-out', _('Direct'));
+
+        var knownRouteOutbounds = { 'PROXY': true, 'direct-out': true };
+        uciGroups.forEach(function(g) {
+            if (g.name && !knownRouteOutbounds[g.name]) {
+                o.value(g.name, _('Группа: ') + g.name);
+                knownRouteOutbounds[g.name] = true;
+            }
+        });
+        (uci.sections('cheburnet', 'route_policy') || []).forEach(function(rp) {
+            if (rp.outbound && !knownRouteOutbounds[rp.outbound]) {
+                o.value(rp.outbound, rp.outbound);
+                knownRouteOutbounds[rp.outbound] = true;
+            }
+        });
+        o.editable = true;
+
+        var apiToken = uci.get('cheburnet', 'main', 'api_token') || '';
+        var nodeReqHeaders = {};
+        if (apiToken) {
+            nodeReqHeaders['X-API-Token'] = apiToken;
+        }
+
+        var outboundSelect = o;
+        fetch('http://' + window.location.hostname + ':8088/api/v1/nodes', {
+            headers: nodeReqHeaders
+        })
+            .then(function(r) { return r.ok ? r.json() : []; })
+            .then(function(nodes) {
+                if (Array.isArray(nodes)) {
+                    nodes.forEach(function(n) {
+                        if (!knownRouteOutbounds[n.tag]) {
+                            outboundSelect.value(n.tag, n.tag + ' (' + n.protocol + ')');
+                            knownRouteOutbounds[n.tag] = true;
+                        }
+                    });
+                }
+            })
+            .catch(function() {});
+
+        o = routeSec.option(form.TextValue, 'custom_domains', _('Дополнительные домены'));
+        setupMultiLineOption(o, 'example.com\nsub.domain.org');
+        o.modalonly = true;
+
+        o = routeSec.option(form.TextValue, 'custom_subnets', _('Дополнительные подсети'));
+        setupMultiLineOption(o, '1.1.1.0/24\n8.8.8.8/32');
+        o.modalonly = true;
+
+        // --- 5. СЕКЦИЯ ПОЛИТИК УСТРОЙСТВ (CLIENT POLICIES) ---
+        var clientSec = m.section(form.GridSection, 'client_rule', _('Правила для устройств (Client Policy)'));
         clientSec.anonymous = true;
         clientSec.addremove = true;
         clientSec.sortable = true;
 
         o = clientSec.option(form.Flag, 'enabled', _('Вкл'));
         o.default = '1';
+        o.rmempty = false;
         o.editable = true;
 
         o = clientSec.option(form.Value, 'name', _('Имя устройства'));
+        o.rmempty = false;
         o.editable = true;
 
         o = clientSec.option(form.Value, 'target', _('IP или MAC'));
@@ -1281,28 +1404,27 @@ return view.extend({
         o.default = 'rules';
         o.editable = true;
 
-        o = clientSec.option(form.ListValue, 'outbound', _('Шлюз выхода (Multi-Outbound)'));
+        o = clientSec.option(form.ListValue, 'outbound', _('Шлюз выхода'));
         o.depends('mode', 'full_proxy');
         o.value('', _('По умолчанию (PROXY / Основной)'));
         o.value('direct-out', _('Direct (Напрямую)'));
 
-        var uciGroups = uci.sections('cheburnet', 'node_group');
-        if (Array.isArray(uciGroups)) {
-            uciGroups.forEach(function(g) {
-                if (g.name) {
-                    o.value(g.name, _('Группа: ') + g.name);
-                }
-            });
-        }
+        var knownClientOutbounds = { '': true, 'direct-out': true };
+        uciGroups.forEach(function(g) {
+            if (g.name && !knownClientOutbounds[g.name]) {
+                o.value(g.name, _('Группа: ') + g.name);
+                knownClientOutbounds[g.name] = true;
+            }
+        });
+        (uci.sections('cheburnet', 'client_rule') || []).forEach(function(cr) {
+            if (cr.outbound && !knownClientOutbounds[cr.outbound]) {
+                o.value(cr.outbound, cr.outbound);
+                knownClientOutbounds[cr.outbound] = true;
+            }
+        });
         o.editable = true;
 
         var clientOutboundSelect = o;
-        var apiToken = uci.get('cheburnet', 'main', 'api_token') || '';
-        var nodeReqHeaders = {};
-        if (apiToken) {
-            nodeReqHeaders['X-API-Token'] = apiToken;
-        }
-
         fetch('http://' + window.location.hostname + ':8088/api/v1/nodes', {
             headers: nodeReqHeaders
         })
@@ -1310,126 +1432,159 @@ return view.extend({
             .then(function(nodes) {
                 if (Array.isArray(nodes)) {
                     nodes.forEach(function(n) {
-                        clientOutboundSelect.value(n.tag, n.tag + ' (' + n.protocol + ')');
+                        if (!knownClientOutbounds[n.tag]) {
+                            clientOutboundSelect.value(n.tag, n.tag + ' (' + n.protocol + ')');
+                            knownClientOutbounds[n.tag] = true;
+                        }
                     });
                 }
             })
             .catch(function() {});
 
-        // --- 6. СЕКЦИЯ МАРШРУТИЗАЦИИ СЕРВИСОВ ---
-        var routeSec = m.section(form.GridSection, 'route_policy', _('Секции маршрутизации сервисов (Route Policies)'));
-        routeSec.anonymous = true;
-        routeSec.addremove = true;
-        routeSec.sortable = true;
+        // --- 6. СЕКЦИЯ ГРУПП КЛАССИФИКАЦИИ СЕРВЕРОВ (NODE GROUPS) ---
+        var groupSec = m.section(form.GridSection, 'node_group', _('Группы серверов и Multi-WAN (Node Groups)'));
+        groupSec.anonymous = true;
+        groupSec.addremove = true;
+        groupSec.sortable = true;
 
-        o = routeSec.option(form.Flag, 'enabled', _('Вкл'));
+        o = groupSec.option(form.Flag, 'enabled', _('Вкл'));
         o.default = '1';
+        o.rmempty = false;
         o.editable = true;
 
-        o = routeSec.option(form.Value, 'name', _('Имя секции'));
+        o = groupSec.option(form.Value, 'name', _('Имя группы'));
+        o.placeholder = 'lte / game / stream';
+        o.rmempty = false;
+        o.validate = function(section_id, value) {
+            if (!value || !/^[a-z0-9_-]{1,32}$/.test(value)) {
+                return _('Имя группы должно содержать от 1 до 32 символов (строчные латинские буквы, цифры, тире или подчёркивание)');
+            }
+            return true;
+        };
         o.editable = true;
 
-        o = constants.createRulesetsOption(routeSec, 'rulesets', _('Списки'));
+        o = groupSec.option(form.Value, 'priority', _('Приоритет'));
+        o.datatype = 'integer';
+        o.default = '50';
         o.editable = true;
 
-        o = routeSec.option(form.ListValue, 'outbound', _('Сервер выхода'));
-        o.value('PROXY', _('PROXY / AUTO'));
-        o.value('direct-out', _('Direct'));
+        o = groupSec.option(form.Value, 'bind_interface', _('Интерфейс выхода (Multi-WAN)'));
+        o.placeholder = 'wwan0 / eth1 / wan';
+        o.editable = true;
+        o.description = _('Имя физического сетевого интерфейса Linux для отправки туннелей этой группы (Policy Routing / Dual-WAN).');
 
-        if (Array.isArray(uciGroups)) {
-            uciGroups.forEach(function(g) {
-                if (g.name) {
-                    o.value(g.name, _('Группа: ') + g.name);
+        o = groupSec.option(form.DynamicList, 'regex', _('Регулярные выражения (RegExp)'));
+        o.placeholder = '(?i)(lte|white|ru-direct)';
+        o.editable = true;
+
+        var sectionBindings = [
+            { sec: statusSec, tab: 'overview', isCard: false },
+            { sec: s,         tab: 'settings', isCard: true },
+            { sec: subSec,    tab: 'subs',     isCard: true },
+            { sec: routeSec,  tab: 'routing',  isCard: true },
+            { sec: clientSec, tab: 'clients',  isCard: true },
+            { sec: groupSec,  tab: 'clients',  isCard: true }
+        ];
+
+        sectionBindings.forEach(function(item) {
+            var origRender = item.sec.render;
+            item.sec.render = function() {
+                return Promise.resolve(origRender.apply(this, arguments)).then(function(node) {
+                    if (node) {
+                        node.setAttribute('data-cb-tab', item.tab);
+                        if (item.isCard) {
+                            node.classList.add('cb-section-card');
+                        }
+                    }
+                    return node;
+                });
+            };
+        });
+
+        function syncActiveTabState(rootNode) {
+            if (!rootNode) return;
+            var boundNodes = rootNode.querySelectorAll('[data-cb-tab]');
+            if (!boundNodes || boundNodes.length === 0) return;
+
+            var activeTab = 'overview';
+            try {
+                var saved = sessionStorage.getItem('cheburnet_active_tab');
+                if (saved) activeTab = saved;
+            } catch (e) {}
+
+            var navBar = rootNode.querySelector('.cb-nav-bar');
+            if (!navBar) {
+                var tabs = [
+                    { id: 'overview', label: _('Обзор и узлы') },
+                    { id: 'settings', label: _('Основные') },
+                    { id: 'subs',     label: _('Подписки') },
+                    { id: 'routing',  label: _('Маршрутизация') },
+                    { id: 'clients',  label: _('Устройства') }
+                ];
+                navBar = E('div', { 'class': 'cb-nav-bar' });
+                tabs.forEach(function(t) {
+                    var btn = E('button', {
+                        'type': 'button',
+                        'class': 'cb-nav-btn' + (t.id === activeTab ? ' is-active' : ''),
+                        'data-tab-id': t.id,
+                        'click': function() {
+                            try { sessionStorage.setItem('cheburnet_active_tab', t.id); } catch (e) {}
+                            syncActiveTabState(rootNode);
+                        }
+                    }, t.label);
+                    navBar.appendChild(btn);
+                });
+                var firstSec = boundNodes[0];
+                if (firstSec && firstSec.parentNode) {
+                    firstSec.parentNode.insertBefore(navBar, firstSec);
                 }
+            }
+
+            navBar.querySelectorAll('.cb-nav-btn').forEach(function(btn) {
+                btn.classList.toggle('is-active', btn.getAttribute('data-tab-id') === activeTab);
+            });
+
+            boundNodes.forEach(function(secNode) {
+                secNode.classList.toggle('cb-section-hidden', secNode.getAttribute('data-cb-tab') !== activeTab);
             });
         }
-        o.editable = true;
 
-        var outboundSelect = o;
-        fetch('http://' + window.location.hostname + ':8088/api/v1/nodes', {
-            headers: nodeReqHeaders
-        })
-            .then(function(r) { return r.ok ? r.json() : []; })
-            .then(function(nodes) {
-                if (Array.isArray(nodes)) {
-                    nodes.forEach(function(n) {
-                        outboundSelect.value(n.tag, n.tag + ' (' + n.protocol + ')');
+        var origMapRender = m.render;
+        m.render = function() {
+            return Promise.resolve(origMapRender.apply(this, arguments)).then(function(mapNode) {
+                syncActiveTabState(mapNode);
+
+                if (window.MutationObserver && mapNode && !mapNode._cbTabObserver) {
+                    var observer = new MutationObserver(function() {
+                        syncActiveTabState(mapNode);
                     });
-                }
-            })
-            .catch(function() {});
-
-        o = routeSec.option(form.TextValue, 'custom_domains', _('Дополнительные домены'));
-        setupMultiLineOption(o, 'example.com\nsub.domain.org');
-        o.modalonly = true;
-
-        o = routeSec.option(form.TextValue, 'custom_subnets', _('Дополнительные подсети'));
-        setupMultiLineOption(o, '1.1.1.0/24\n8.8.8.8/32');
-        o.modalonly = true;
-
-        return m.render().then(function(mapNode) {
-            var sections = mapNode.querySelectorAll('.cbi-section');
-            sections.forEach(function(secNode) {
-                var titleEl = secNode.querySelector('h2, h3, .cbi-section-title');
-                if (!titleEl) return;
-
-                var titleText = titleEl.textContent.trim();
-                if (!titleText || titleText.indexOf('Состояние, диагностика') !== -1) return;
-
-                var details = E('details', {
-                    'class': 'cb-accordion'
-                }, [
-                    E('summary', {}, [
-                        E('span', {}, titleText)
-                    ])
-                ]);
-
-                details.open = false;
-                titleEl.style.display = 'none';
-
-                var bodyWrapper = E('div', { 'style': 'margin-top: 10px;' });
-                while (secNode.firstChild) {
-                    bodyWrapper.appendChild(secNode.firstChild);
+                    observer.observe(mapNode, { childList: true, subtree: true });
+                    mapNode._cbTabObserver = observer;
                 }
 
-                details.appendChild(bodyWrapper);
-                secNode.appendChild(details);
+                return mapNode;
             });
+        };
 
-            return mapNode;
-        });
+        return m.render();
     },
 
     handleSaveApply: function(ev, mode) {
+        if (document.activeElement && typeof document.activeElement.blur === 'function') {
+            document.activeElement.blur();
+        }
         ui.showIndicator('saving-cheburnet', _('Применение конфигурации без перезагрузки...'));
-        return this.handleSave(ev).then(function() {
+        var savePromise = this.formMap ? this.formMap.save() : this.handleSave(ev);
+        return savePromise.then(function() {
             return uci.save().then(function() {
                 return uci.apply().then(function() {
                     uci.unload('cheburnet');
                     return uci.load('cheburnet').then(function() {
-                        var token = uci.get('cheburnet', 'main', 'api_token') || '';
-                        var headers = {};
-                        if (token) {
-                            headers['X-API-Token'] = token;
-                        }
-                        return fetch('http://' + window.location.hostname + ':8088/api/v1/reload', {
-                            method: 'POST',
-                            headers: headers
-                        }).then(function(r) {
-                            return r.json().catch(function() { return {}; });
-                        }).then(function(res) {
+                        setTimeout(function() {
                             ui.hideIndicator('saving-cheburnet');
-                            if (res && res.error) {
-                                ui.addNotification(null, E('p', {}, _('Ошибка применения: ') + res.error), 'error');
-                            } else {
-                                ui.addNotification(null, E('p', {}, _('Настройки применены на горячую (узлов: ') + (res.nodes || 0) + ')'), 'info');
-                            }
+                            ui.addNotification(null, E('p', {}, _('Настройки сохранены и применены')), 'info');
                             window.cheburRefreshDashboardUI();
-                            setTimeout(window.cheburRefreshDashboardUI, 500);
-                        }).catch(function(err) {
-                            ui.hideIndicator('saving-cheburnet');
-                            ui.addNotification(null, E('p', {}, _('Ошибка связи с API: ') + err.message), 'error');
-                        });
+                        }, 1200);
                     });
                 });
             });

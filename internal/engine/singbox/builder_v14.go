@@ -84,8 +84,6 @@ func srsHasAddressRules(filePath string) bool {
 	if err != nil && len(decompressed) == 0 {
 		return true
 	}
-	// В сериализованном sing-box SRS маркеры правил ip_cidr (0x01) и ip_is_private (0x02)
-	// предваряются длиной/типом; для гарантированной безопасности также проверяем через Decompile при наличии бинарника.
 	_ = decompressed
 	return false
 }
@@ -584,12 +582,23 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 		activeOutboundTag = selectorTag
 	}
 
+	if ag := strings.TrimSpace(cfg.ActiveGroup); ag != "" && !strings.EqualFold(ag, "auto") && createdGroups[ag] {
+		activeOutboundTag = ag
+	}
+
 	sbConfig["outbounds"] = outbounds
+
+	validOutbounds := make(map[string]bool, len(outbounds))
+	for _, ob := range outbounds {
+		if tag, ok := ob["tag"].(string); ok && tag != "" {
+			validOutbounds[tag] = true
+		}
+	}
 
 	routeRules := []map[string]interface{}{
 		{
 			"action":  "sniff",
-			"inbound": []string{"tproxy-in", "dns-in"},
+			"inbound": []string{"tproxy-in", "dns-in", "mixed-in"},
 		},
 		{
 			"action":   "hijack-dns",
@@ -623,6 +632,11 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 			targetOutbound = trimmed
 		}
 
+		if !validOutbounds[targetOutbound] {
+			log.Printf("[WARN] [builder_v14] Skipping client_rule '%s': outbound '%s' not found in compiled outbounds", cp.Name, targetOutbound)
+			continue
+		}
+
 		if cp.Mode == config.ClientModeFullProxy {
 			routeRules = append(routeRules, map[string]interface{}{
 				"action":         "route",
@@ -633,23 +647,30 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 		}
 	}
 
+	policyInbounds := []string{"tproxy-in", "mixed-in"}
+
 	for _, rp := range cfg.RoutePolicies {
 		if !rp.Enabled || rp.Outbound == "" {
 			continue
 		}
 
-		targetOutbound := rp.Outbound
+		targetOutbound := strings.TrimSpace(rp.Outbound)
 		if strings.EqualFold(targetOutbound, "direct") {
 			targetOutbound = "direct-out"
 		} else if (strings.EqualFold(targetOutbound, "auto") || strings.EqualFold(targetOutbound, config.MainSelectorTag)) && configType != "urltest" {
 			targetOutbound = config.MainSelectorTag
 		}
 
+		if !validOutbounds[targetOutbound] {
+			log.Printf("[WARN] [builder_v14] Skipping route_policy '%s': outbound '%s' not found in compiled outbounds", rp.Name, targetOutbound)
+			continue
+		}
+
 		rpDomains := cleanTokens(rp.Domains)
 		if len(rpDomains) > 0 {
 			routeRules = append(routeRules, map[string]interface{}{
 				"action":        "route",
-				"inbound":       []string{"tproxy-in"},
+				"inbound":       policyInbounds,
 				"domain_suffix": rpDomains,
 				"outbound":      targetOutbound,
 			})
@@ -680,7 +701,7 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 		if len(totalPolicySubnets) > 0 {
 			routeRules = append(routeRules, map[string]interface{}{
 				"action":   "route",
-				"inbound":  []string{"tproxy-in"},
+				"inbound":  policyInbounds,
 				"ip_cidr":  totalPolicySubnets,
 				"outbound": targetOutbound,
 			})
@@ -689,7 +710,7 @@ func (b *BuilderV14) Build(cfg *config.CheburConfig, outputPath string) error {
 		if len(policyRuleSets) > 0 {
 			routeRules = append(routeRules, map[string]interface{}{
 				"action":   "route",
-				"inbound":  []string{"tproxy-in"},
+				"inbound":  policyInbounds,
 				"outbound": targetOutbound,
 				"rule_set": policyRuleSets,
 			})
