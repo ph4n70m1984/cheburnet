@@ -95,14 +95,15 @@ return baseclass.extend({
     },
 
     refreshStatus: function() {
-        var host = window.location.hostname;
+        var proto = (window.location.protocol === 'https:') ? 'https:' : 'http:';
+        var baseUrl = proto + '//' + window.location.hostname + ':8088';
         var apiToken = uci.get('cheburnet', 'main', 'api_token') || '';
         var headers = {};
         if (apiToken) {
             headers['X-API-Token'] = apiToken;
         }
 
-        fetch('http://' + host + ':8088/api/v1/status')
+        fetch(baseUrl + '/api/v1/status', { headers: headers })
             .then(function(r) { return r.ok ? r.json() : null; })
             .then(function(data) {
                 if (!data) return;
@@ -115,10 +116,13 @@ return baseclass.extend({
                 var visibleBadge = document.getElementById('cb-nodes-visible-count');
                 var rawCount = (data.total_nodes !== undefined) ? data.total_nodes : data.nodes_count;
                 if (rawCount !== undefined) {
-                    var cleanCount = Math.max(0, parseInt(rawCount, 10) - (rawCount > 0 ? 0 : 0));
+                    var cleanCount = Math.max(0, parseInt(rawCount, 10));
                     if (countEl) countEl.textContent = String(cleanCount);
                     if (visibleBadge && (!visibleBadge.textContent || visibleBadge.textContent === '0')) {
                         visibleBadge.textContent = String(cleanCount);
+                    }
+                    if (typeof window.cheburUpdateTabBadges === 'function') {
+                        window.cheburUpdateTabBadges();
                     }
                 }
                 var ipEl = document.getElementById('outbound-ip');
@@ -126,7 +130,7 @@ return baseclass.extend({
             })
             .catch(function() {});
 
-        fetch('http://' + host + ':8088/api/v1/updates/check', { headers: headers })
+        fetch(baseUrl + '/api/v1/updates/check', { headers: headers })
             .then(function(r) { return r.ok ? r.json() : null; })
             .then(function(rep) {
                 if (!rep) return;
@@ -146,12 +150,75 @@ return baseclass.extend({
         var currentFilterMode = 'all';
         var currentSearchQuery = '';
         var sortByLatencyAsc = false;
+        var nodesMetaByTag = {};
+
+        function getApiBaseUrl() {
+            var proto = (window.location.protocol === 'https:') ? 'https:' : 'http:';
+            return proto + '//' + window.location.hostname + ':8088';
+        }
+
+        function getClashBaseUrl() {
+            var proto = (window.location.protocol === 'https:') ? 'https:' : 'http:';
+            return proto + '//' + window.location.hostname + ':9090';
+        }
+
+        function parseNodeTech(tag, rawProto, transport, security) {
+            var upperTag = String(tag || '').toUpperCase();
+            var p = String(rawProto || '').toUpperCase();
+            var tr = String(transport || '').toUpperCase();
+            var sec = String(security || '').toUpperCase();
+
+            if (!p || p === 'SELECTOR' || p === 'URLTEST') {
+                p = '';
+            }
+
+            if (!p) {
+                if (upperTag.indexOf('VLESS') !== -1) p = 'VLESS';
+                else if (upperTag.indexOf('VMESS') !== -1) p = 'VMESS';
+                else if (upperTag.indexOf('TROJAN') !== -1) p = 'TROJAN';
+                else if (upperTag.indexOf('HY2') !== -1 || upperTag.indexOf('HYSTERIA') !== -1) p = 'HY2';
+                else if (upperTag.indexOf('TUIC') !== -1) p = 'TUIC';
+                else if (upperTag.indexOf('SHADOWSOCKS') !== -1 || upperTag.indexOf('_SS_') !== -1 || upperTag.indexOf(' SS ') !== -1) p = 'SS';
+                else if (upperTag.indexOf('WIREGUARD') !== -1 || upperTag.indexOf('_WG_') !== -1) p = 'WG';
+                else p = 'PROXY';
+            }
+
+            if (!tr) {
+                if (upperTag.indexOf('XHTTP') !== -1 || upperTag.indexOf('SPLITHTTP') !== -1) tr = 'XHTTP';
+                else if (upperTag.indexOf('HTTPUPGRADE') !== -1) tr = 'HTTPUPGRADE';
+                else if (upperTag.indexOf('GRPC') !== -1) tr = 'GRPC';
+                else if (upperTag.indexOf('WS') !== -1 || upperTag.indexOf('WEBSOCKET') !== -1) tr = 'WS';
+                else if (upperTag.indexOf('H2') !== -1 || upperTag.indexOf('HTTP2') !== -1) tr = 'H2';
+                else if (p === 'VLESS' || p === 'VMESS' || p === 'TROJAN') tr = 'TCP';
+            }
+
+            if (!sec) {
+                if (upperTag.indexOf('REALITY') !== -1) sec = 'REALITY';
+                else if (upperTag.indexOf('XTLS') !== -1) sec = 'XTLS';
+                else if (upperTag.indexOf('TLS') !== -1 || upperTag.indexOf('_443') !== -1 || upperTag.indexOf(':443') !== -1) sec = 'TLS';
+            }
+
+            var parts = [p];
+            if (tr && parts.indexOf(tr) === -1) parts.push(tr);
+            if (sec && parts.indexOf(sec) === -1) parts.push(sec);
+            return parts.join(' / ');
+        }
 
         function getAuthHeaders(customHeaders) {
             var headers = customHeaders || {};
             var apiToken = uci.get('cheburnet', 'main', 'api_token') || '';
             if (apiToken) {
                 headers['X-API-Token'] = apiToken;
+            }
+            return headers;
+        }
+
+        function getClashHeaders() {
+            var headers = {};
+            var secretInput = document.getElementById('cb-clash-secret-input');
+            var secret = (secretInput && secretInput.value) ? secretInput.value.trim() : (uci.get('cheburnet', 'main', 'clash_api_secret') || '');
+            if (secret) {
+                headers['Authorization'] = 'Bearer ' + secret;
             }
             return headers;
         }
@@ -247,7 +314,7 @@ return baseclass.extend({
             var controller = new AbortController();
             var timeoutId = setTimeout(function() { controller.abort(); }, 6000);
 
-            fetch('http://' + window.location.hostname + ':8088/api/v1/actions/' + action, {
+            fetch(getApiBaseUrl() + '/api/v1/actions/' + action, {
                 method: 'POST',
                 headers: getAuthHeaders(),
                 signal: controller.signal
@@ -337,28 +404,34 @@ return baseclass.extend({
         }
 
         function fetchDiagnosticsOnce() {
-            var host = window.location.hostname;
             var controller = new AbortController();
             var timeoutId = setTimeout(function() { controller.abort(); }, 3500);
 
-            fetch('http://' + host + ':8088/api/v1/diagnostics', { signal: controller.signal })
+            fetch(getApiBaseUrl() + '/api/v1/diagnostics', {
+                headers: getAuthHeaders(),
+                signal: controller.signal
+            })
                 .then(function(r) {
                     clearTimeout(timeoutId);
-                    return r.ok ? r.json() : null;
+                    if (!r.ok) {
+                        console.warn('[Chebur.NET] /api/v1/diagnostics HTTP', r.status);
+                        return null;
+                    }
+                    return r.json();
                 })
                 .then(function(snap) {
                     if (snap) {
                         renderDiagnosticSnapshot(snap);
                     }
                 })
-                .catch(function() {
+                .catch(function(err) {
                     clearTimeout(timeoutId);
+                    console.warn('[Chebur.NET] diagnostics fetch error:', err);
                 });
         }
 
         function checkUpdatesOnce() {
-            var host = window.location.hostname;
-            fetch('http://' + host + ':8088/api/v1/updates/check', {
+            fetch(getApiBaseUrl() + '/api/v1/updates/check', {
                 headers: getAuthHeaders()
             })
             .then(function(r) { return r.ok ? r.json() : null; })
@@ -371,19 +444,44 @@ return baseclass.extend({
             .catch(function() {});
         }
 
+        function triggerInstantLatencyTest(btnEl) {
+            var testUrl = encodeURIComponent(uci.get('cheburnet', 'main', 'urltest_url') || 'http://cp.cloudflare.com/generate_204');
+            var headers = getClashHeaders();
+            var clashUrl = getClashBaseUrl();
+            var origLabel = btnEl ? btnEl.textContent : '';
+
+            if (btnEl) {
+                btnEl.disabled = true;
+                btnEl.textContent = _('Замер...');
+            }
+
+            fetch(clashUrl + '/group/auto/delay?timeout=5000&url=' + testUrl, { headers: headers })
+                .then(function(r) {
+                    if (!r.ok) {
+                        return fetch(clashUrl + '/group/PROXY/delay?timeout=5000&url=' + testUrl, { headers: headers });
+                    }
+                    return r;
+                })
+                .then(function() {
+                    syncClashDelays();
+                    ui.addNotification(null, E('p', {}, _('Замер задержки серверов выполнен')), 'info');
+                })
+                .catch(function(err) {
+                    ui.addNotification(null, E('p', {}, _('Не удалось выполнить пинг-тест: ') + err.message), 'warning');
+                })
+                .finally(function() {
+                    if (btnEl) {
+                        btnEl.disabled = false;
+                        btnEl.textContent = origLabel || _('⚡ Пинг');
+                    }
+                });
+        }
+
         function syncClashDelays() {
             if (isSyncingDelays) return;
             isSyncingDelays = true;
 
-            var headers = {};
-            var secretInput = document.getElementById('cb-clash-secret-input');
-            var secret = (secretInput && secretInput.value) ? secretInput.value.trim() : (uci.get('cheburnet', 'main', 'clash_api_secret') || '');
-
-            if (secret) {
-                headers['Authorization'] = 'Bearer ' + secret;
-            }
-
-            fetch('http://' + window.location.hostname + ':9090/proxies', { headers: headers })
+            fetch(getClashBaseUrl() + '/proxies', { headers: getClashHeaders() })
                 .then(function(r) { return r.ok ? r.json() : null; })
                 .then(function(data) {
                     if (!data || !data.proxies) return;
@@ -403,12 +501,21 @@ return baseclass.extend({
                     var cardProto = document.getElementById('active-server-proto');
                     if (cardProto) {
                         var activeTag = (proxyGroup && proxyGroup.now === 'auto') ? autoCurrentBest : (proxyGroup ? proxyGroup.now : '');
+                        var clashInfo = (activeTag && data.proxies[activeTag]) ? data.proxies[activeTag] : null;
+                        var techInfo = nodesMetaByTag[activeTag] || parseNodeTech(
+                            activeTag,
+                            clashInfo ? clashInfo.type : '',
+                            clashInfo ? (clashInfo.transport || clashInfo.network) : '',
+                            clashInfo ? (clashInfo.security || clashInfo.tls) : ''
+                        );
                         var subMatch = activeTag ? activeTag.match(/^\[([^\]]+)\]/) : null;
                         var groupLabel = subMatch ? (_('Подписка: ') + subMatch[1]) : _('Пул: основной');
                         var modeLabel = (proxyGroup && (proxyGroup.now === 'auto' || proxyGroup.now === 'AUTO'))
-                            ? _('Режим: Автовыбор (URLTest)')
-                            : _('Режим: Ручной выбор');
-                        cardProto.textContent = modeLabel + ' · ' + groupLabel;
+                            ? _('Автовыбор')
+                            : _('Ручной');
+                        cardProto.innerHTML =
+                            '<span style="font-family: monospace; font-weight: 700; color: var(--cb-text-accent);">' + techInfo + '</span>' +
+                            ' · ' + modeLabel + ' · ' + groupLabel;
                     }
 
                     var autoDelay = 0;
@@ -440,8 +547,13 @@ return baseclass.extend({
         }
 
         function syncRealtimeStatus() {
-            fetch('http://' + window.location.hostname + ':8088/api/v1/status')
-                .then(function(r) { return r.json(); })
+            fetch(getApiBaseUrl() + '/api/v1/status', {
+                headers: getAuthHeaders()
+            })
+                .then(function(r) {
+                    if (!r.ok) throw new Error('HTTP ' + r.status);
+                    return r.json();
+                })
                 .then(function(data) {
                     var statusEl = document.getElementById('daemon-status');
                     if (statusEl) {
@@ -459,7 +571,8 @@ return baseclass.extend({
                         nodesModule.highlightActiveNode(data.active_node, '');
                     }
                 })
-                .catch(function() {
+                .catch(function(err) {
+                    console.warn('[Chebur.NET] status fetch error:', err);
                     var statusEl = document.getElementById('daemon-status');
                     if (statusEl) {
                         statusEl.textContent = '● ' + _('Офлайн');
@@ -470,49 +583,67 @@ return baseclass.extend({
 
         function connectWebSocket() {
             var host = window.location.hostname;
+            var wsProto = (window.location.protocol === 'https:') ? 'wss:' : 'ws:';
             var apiToken = uci.get('cheburnet', 'main', 'api_token') || '';
-            var wsUrl = 'ws://' + host + ':8088/ws/telemetry' + (apiToken ? ('?token=' + encodeURIComponent(apiToken)) : '');
+            var wsUrl = wsProto + '//' + host + ':8088/ws/telemetry' + (apiToken ? ('?token=' + encodeURIComponent(apiToken)) : '');
 
-            var ws = new WebSocket(wsUrl);
-            window.cheburWs = ws;
+            try {
+                if (window.cheburWs && (window.cheburWs.readyState === WebSocket.OPEN || window.cheburWs.readyState === WebSocket.CONNECTING)) {
+                    return;
+                }
 
-            ws.onmessage = function(event) {
-                try {
-                    var msg = JSON.parse(event.data);
-                    if (msg.active_node && window.cheburActiveNodeTag !== 'auto') {
-                        nodesModule.highlightActiveNode(msg.active_node, '');
-                    }
-                    if (msg.type === 'update_report' && msg.data) {
-                        self.showUpdateNotification(msg.data);
-                        self.renderUpdateReport(msg.data);
-                    }
-                    if (msg.type === 'diagnostic.snapshot' && msg.snapshot) {
-                        renderDiagnosticSnapshot(msg.snapshot);
-                    } else if ((msg.type === 'diagnostic.problem_created' || msg.type === 'diagnostic.problem_updated') && msg.problem) {
-                        window.cheburProblems[msg.problem.id] = msg.problem;
-                        renderProblemsCards();
-                        updateBannerContent();
-                    } else if (msg.type === 'diagnostic.problem_resolved' && msg.problem_id) {
-                        delete window.cheburProblems[msg.problem_id];
-                        renderProblemsCards();
-                        updateBannerContent();
-                    }
-                    if (msg.type === 'upgrade_error' && msg.error) {
-                        ui.addNotification(null, E('p', {}, _('Ошибка обновления: ') + msg.error), 'error');
-                        var b = document.getElementById('update-notification-banner');
-                        var txt = document.getElementById('update-banner-text');
-                        if (b && txt) {
-                            b.style.display = 'flex';
-                            b.style.background = 'var(--cb-err-bg)';
-                            b.style.border = '1px solid var(--cb-err-border)';
-                            b.style.color = 'var(--cb-err-text)';
-                            txt.innerHTML = '✖ <strong>' + _('Сбой:') + '</strong> ' + msg.error;
+                var ws = new WebSocket(wsUrl);
+                window.cheburWs = ws;
+
+                ws.onerror = function(err) {
+                    console.error('[Chebur.NET] WebSocket error:', wsUrl, err);
+                };
+
+                ws.onmessage = function(event) {
+                    try {
+                        var msg = JSON.parse(event.data);
+                        if (msg.active_node && window.cheburActiveNodeTag !== 'auto') {
+                            nodesModule.highlightActiveNode(msg.active_node, '');
                         }
+                        if (msg.type === 'update_report' && msg.data) {
+                            self.showUpdateNotification(msg.data);
+                            self.renderUpdateReport(msg.data);
+                        }
+                        if (msg.type === 'diagnostic.snapshot' && msg.snapshot) {
+                            renderDiagnosticSnapshot(msg.snapshot);
+                        } else if ((msg.type === 'diagnostic.problem_created' || msg.type === 'diagnostic.problem_updated') && msg.problem) {
+                            window.cheburProblems[msg.problem.id] = msg.problem;
+                            renderProblemsCards();
+                            updateBannerContent();
+                        } else if (msg.type === 'diagnostic.problem_resolved' && msg.problem_id) {
+                            delete window.cheburProblems[msg.problem_id];
+                            renderProblemsCards();
+                            updateBannerContent();
+                        }
+                        if (msg.type === 'upgrade_error' && msg.error) {
+                            ui.addNotification(null, E('p', {}, _('Ошибка обновления: ') + msg.error), 'error');
+                            var b = document.getElementById('update-notification-banner');
+                            var txt = document.getElementById('update-banner-text');
+                            if (b && txt) {
+                                b.style.display = 'flex';
+                                b.style.background = 'var(--cb-err-bg)';
+                                b.style.border = '1px solid var(--cb-err-border)';
+                                b.style.color = 'var(--cb-err-text)';
+                                txt.innerHTML = '✖ <strong>' + _('Сбой:') + '</strong> ' + msg.error;
+                            }
+                        }
+                    } catch (e) {
+                        console.warn('[Chebur.NET] WS parse error:', e);
                     }
-                } catch (e) {}
-            };
+                };
 
-            ws.onclose = function() { setTimeout(connectWebSocket, 5000); };
+                ws.onclose = function(ev) {
+                    console.warn('[Chebur.NET] WebSocket closed, code:', ev.code, 'reason:', ev.reason);
+                    setTimeout(connectWebSocket, 5000);
+                };
+            } catch (e) {
+                console.error('[Chebur.NET] Failed to construct WebSocket:', e);
+            }
         }
 
         var diagBanner = E('div', {
@@ -593,7 +724,7 @@ return baseclass.extend({
         var searchInput = E('input', {
             'type': 'search',
             'class': 'cb-nodes-search',
-            'placeholder': _('Поиск по имени или протоколу...'),
+            'placeholder': _('Поиск по имени, протоколу (xhttp, reality, tls)...'),
             'input': function(e) {
                 currentSearchQuery = e.target.value || '';
                 applyNodesFilterAndSort();
@@ -606,6 +737,16 @@ return baseclass.extend({
                 }
             }
         });
+
+        var pingAllBtn = E('button', {
+            'type': 'button',
+            'class': 'cb-pill cb-pill-ping',
+            'title': _('Немедленно замерить задержку всех серверов'),
+            'click': function(e) {
+                e.preventDefault();
+                triggerInstantLatencyTest(this);
+            }
+        }, _('⚡ Пинг'));
 
         var sortBtn = E('button', {
             'type': 'button',
@@ -648,6 +789,7 @@ return baseclass.extend({
                 pillsContainer.appendChild(makePill(sub, 'sub:' + sub, false));
             });
 
+            pillsContainer.appendChild(pingAllBtn);
             pillsContainer.appendChild(sortBtn);
         }
 
@@ -711,14 +853,14 @@ return baseclass.extend({
             nodesDetails
         ]);
 
-        setTimeout(function() {
-            var host = window.location.hostname;
+        function fetchAndRenderNodes() {
             var listEl = document.getElementById('chebur-nodes-list');
+            if (!listEl) return;
 
-            fetch('http://' + host + ':8088/api/v1/nodes', {
+            fetch(getApiBaseUrl() + '/api/v1/nodes', {
                 headers: getAuthHeaders()
             })
-            .then(function(r) { return r.json(); })
+            .then(function(r) { return r.ok ? r.json() : []; })
             .then(function(nodes) {
                 if (!nodes || nodes.length === 0) return;
 
@@ -740,6 +882,14 @@ return baseclass.extend({
                         subSet[subName] = true;
                     }
 
+                    var techLabel = parseNodeTech(
+                        node.tag,
+                        node.protocol,
+                        node.transport || node.network,
+                        node.security || node.tls
+                    );
+                    nodesMetaByTag[node.tag] = techLabel;
+
                     var latText = node.latency > 0 ? (node.latency + ' ms') : _('Опрос...');
                     var statusHTML = (node.latency > 0)
                         ? '<span style="color: var(--cb-ok-text); font-weight: 600;">● ' + _('Доступен') + '</span>'
@@ -751,7 +901,7 @@ return baseclass.extend({
                         'data-idx': String(idx),
                         'data-tag': node.tag,
                         'data-sub': subName,
-                        'data-search': node.tag + ' ' + (node.protocol || ''),
+                        'data-search': node.tag + ' ' + techLabel,
                         'data-latency': node.latency > 0 ? String(node.latency) : '999999',
                         'data-online': node.latency > 0 ? '1' : '0',
                         'click': function() {
@@ -763,7 +913,10 @@ return baseclass.extend({
                                 E('span', { 'class': 'cb-node-title' }, node.tag)
                             ]),
                             E('div', { 'class': 'cb-node-meta' }, [
-                                E('span', { 'class': 'node-proto-label' }, (node.protocol || 'proxy').toUpperCase()),
+                                E('span', {
+                                    'class': 'node-proto-label',
+                                    'style': 'font-family: monospace; font-weight: 700; color: var(--cb-text-accent);'
+                                }, techLabel),
                                 E('span', {}, '·'),
                                 E('span', { 'id': 'node-status-' + node.tag, 'innerHTML': statusHTML })
                             ])
@@ -779,13 +932,23 @@ return baseclass.extend({
 
                 var countEl = document.getElementById('total-nodes');
                 if (countEl) countEl.textContent = String(realNodesCount);
+                if (typeof window.cheburUpdateTabBadges === 'function') {
+                    window.cheburUpdateTabBadges();
+                }
 
                 renderFilterPills(Object.keys(subSet));
                 applyNodesFilterAndSort();
                 setTimeout(syncClashDelays, 400);
             })
-            .catch(function() {});
+            .catch(function(err) {
+                console.warn('[Chebur.NET] nodes fetch error:', err);
+            });
+        }
 
+        window.addEventListener('cheburnet:reloaded', fetchAndRenderNodes);
+
+        setTimeout(function() {
+            fetchAndRenderNodes();
             syncRealtimeStatus();
             fetchDiagnosticsOnce();
             checkUpdatesOnce();

@@ -133,8 +133,8 @@ return view.extend({
                     display: inline-flex;
                     align-items: center;
                     justify-content: center;
-                    gap: 6px;
-                    padding: 7px 14px;
+                    gap: 5px;
+                    padding: 7px 12px;
                     border: 1px solid transparent;
                     border-radius: 7px;
                     background: transparent;
@@ -154,6 +154,26 @@ return view.extend({
                     color: var(--cb-text-main);
                     border-color: var(--cb-border);
                     box-shadow: 0 1px 3px rgba(0, 0, 0, 0.08);
+                }
+                .cb-nav-badge {
+                    display: inline-flex;
+                    align-items: center;
+                    justify-content: center;
+                    min-width: 17px;
+                    height: 17px;
+                    padding: 0 5px;
+                    border-radius: 999px;
+                    font-size: 10.5px;
+                    font-weight: 700;
+                    line-height: 1;
+                    background: var(--cb-badge-bg);
+                    border: 1px solid var(--cb-badge-border);
+                    color: var(--cb-text-muted);
+                }
+                .cb-nav-btn.is-active .cb-nav-badge {
+                    background: var(--cb-card-active-bg);
+                    border-color: var(--cb-card-active-border);
+                    color: var(--cb-text-accent);
                 }
 
                 .cb-section-card {
@@ -203,6 +223,7 @@ return view.extend({
                 .cb-control-buttons {
                     display: flex;
                     align-items: center;
+                    flex-wrap: wrap;
                     gap: 8px;
                 }
                 .cb-btn {
@@ -219,6 +240,10 @@ return view.extend({
                     border: 1px solid transparent;
                     text-decoration: none;
                     white-space: nowrap;
+                }
+                .cb-btn:disabled {
+                    opacity: 0.6;
+                    cursor: not-allowed;
                 }
                 .cb-btn-start {
                     background: var(--cb-ok-bg);
@@ -244,6 +269,14 @@ return view.extend({
                 .cb-btn-restart:hover {
                     background: var(--cb-card-active-bg);
                     border-color: var(--cb-card-active-border);
+                }
+                .cb-btn-sub {
+                    background: var(--cb-card-active-bg);
+                    color: var(--cb-text-accent);
+                    border-color: var(--cb-card-active-border);
+                }
+                .cb-btn-sub:hover {
+                    filter: brightness(1.06);
                 }
 
                 .cb-kpi-grid {
@@ -428,10 +461,18 @@ return view.extend({
                     color: var(--cb-text-muted);
                     transition: all 0.15s ease;
                 }
+                .cb-pill:disabled {
+                    opacity: 0.6;
+                    cursor: not-allowed;
+                }
                 .cb-pill.active {
                     background: var(--cb-card-active-bg);
                     border-color: var(--cb-card-active-border);
                     color: var(--cb-text-main);
+                }
+                .cb-pill-ping {
+                    border-color: var(--cb-card-active-border);
+                    color: var(--cb-text-accent);
                 }
 
                 .cb-node-list {
@@ -571,8 +612,14 @@ return view.extend({
                         padding: 3px;
                     }
                     .cb-nav-btn {
-                        padding: 6px 8px;
-                        font-size: 11.5px;
+                        padding: 6px 7px;
+                        font-size: 11px;
+                        gap: 3px;
+                    }
+                    .cb-nav-badge {
+                        padding: 0 4px;
+                        height: 15px;
+                        font-size: 9.5px;
                     }
                     .cb-kpi-grid {
                         grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -583,7 +630,7 @@ return view.extend({
                     }
                     .cb-control-buttons {
                         display: grid;
-                        grid-template-columns: repeat(3, 1fr);
+                        grid-template-columns: repeat(2, 1fr);
                         gap: 6px;
                     }
                     .cb-btn {
@@ -664,6 +711,44 @@ return view.extend({
             };
         }
 
+        window.cheburUpdateTabBadges = function() {
+            var subsCount = (uci.sections('cheburnet', 'subscription') || []).filter(function(s) {
+                return s.enabled !== '0';
+            }).length;
+            var routesCount = (uci.sections('cheburnet', 'route_policy') || []).filter(function(r) {
+                return r.enabled !== '0';
+            }).length;
+            var clientsCount = (uci.sections('cheburnet', 'client_rule') || []).filter(function(c) {
+                return c.enabled !== '0';
+            }).length;
+            var groupsCount = (uci.sections('cheburnet', 'node_group') || []).filter(function(g) {
+                return g.enabled !== '0';
+            }).length;
+
+            var totalNodesEl = document.getElementById('total-nodes');
+            var nodesCount = totalNodesEl ? (parseInt(totalNodesEl.textContent, 10) || 0) : 0;
+
+            var badgeMap = {
+                'overview': nodesCount > 0 ? String(nodesCount) : '',
+                'subs':     subsCount > 0 ? String(subsCount) : '',
+                'routing':  routesCount > 0 ? String(routesCount) : '',
+                'clients':  (clientsCount + groupsCount) > 0 ? String(clientsCount + groupsCount) : ''
+            };
+
+            Object.keys(badgeMap).forEach(function(tabId) {
+                var badgeEl = document.getElementById('cb-tab-badge-' + tabId);
+                if (!badgeEl) return;
+                var nextVal = badgeMap[tabId];
+                if (nextVal) {
+                    if (badgeEl.textContent !== nextVal) badgeEl.textContent = nextVal;
+                    if (badgeEl.style.display !== 'inline-flex') badgeEl.style.display = 'inline-flex';
+                } else {
+                    if (badgeEl.textContent !== '') badgeEl.textContent = '';
+                    if (badgeEl.style.display !== 'none') badgeEl.style.display = 'none';
+                }
+            });
+        };
+
         window.cheburRefreshDashboardUI = function() {
             if (nodesModule && typeof nodesModule.refreshNodes === 'function') {
                 nodesModule.refreshNodes();
@@ -673,9 +758,53 @@ return view.extend({
             if (telemetryModule && typeof telemetryModule.refreshStatus === 'function') {
                 telemetryModule.refreshStatus();
             }
+            if (typeof window.cheburUpdateTabBadges === 'function') {
+                window.cheburUpdateTabBadges();
+            }
             window.dispatchEvent(new CustomEvent('cheburnet:reloaded'));
         };
 
+        window.cheburRefreshSubscriptions = function(btnEl) {
+            var host = window.location.hostname;
+            var proto = (window.location.protocol === 'https:') ? 'https:' : 'http:';
+            var apiToken = uci.get('cheburnet', 'main', 'api_token') || '';
+            var headers = { 'Content-Type': 'application/json' };
+            if (apiToken) {
+                headers['X-API-Token'] = apiToken;
+            }
+
+            if (btnEl) btnEl.disabled = true;
+            ui.showIndicator('chebur-sub-refresh', _('Обновление подписок и перезагрузка ядра...'));
+
+            fetch(proto + '//' + host + ':8088/api/v1/subscriptions/update', {
+                method: 'POST',
+                headers: headers
+            })
+            .then(function(r) {
+                if (!r.ok) {
+                    return r.json().catch(function() { return {}; }).then(function(errBody) {
+                        throw new Error(errBody.error || ('HTTP ' + r.status));
+                    });
+                }
+                return r.json().catch(function() { return {}; });
+            })
+            .then(function(res) {
+                setTimeout(function() {
+                    ui.hideIndicator('chebur-sub-refresh');
+                    if (btnEl) btnEl.disabled = false;
+                    var countInfo = (res && res.total_nodes !== undefined)
+                        ? (' (' + _('узлов: ') + res.total_nodes + ')')
+                        : '';
+                    ui.addNotification(null, E('p', {}, _('Подписки обновлены') + countInfo), 'info');
+                    window.cheburRefreshDashboardUI();
+                }, 800);
+            })
+            .catch(function(err) {
+                ui.hideIndicator('chebur-sub-refresh');
+                if (btnEl) btnEl.disabled = false;
+                ui.addNotification(null, E('p', {}, _('Ошибка обновления подписок: ') + err.message), 'error');
+            });
+        };
         window.cheburManageService = function(action) {
             var labels = {
                 'start': _('Запуск службы...'),
@@ -934,7 +1063,13 @@ return view.extend({
                         'class': 'cb-btn cb-btn-restart',
                         'type': 'button',
                         'click': function() { window.cheburManageService('restart'); }
-                    }, [ E('span', {}, '⟳'), _('Перезапустить') ])
+                    }, [ E('span', {}, '⟳'), _('Перезапустить') ]),
+                    E('button', {
+                        'class': 'cb-btn cb-btn-sub',
+                        'type': 'button',
+                        'title': _('Принудительно скачать актуальные списки серверов по ссылкам подписок'),
+                        'click': function() { window.cheburRefreshSubscriptions(this); }
+                    }, [ E('span', {}, '↻'), _('Подписки') ])
                 ])
             ]);
 
@@ -1523,6 +1658,12 @@ return view.extend({
                 ];
                 navBar = E('div', { 'class': 'cb-nav-bar' });
                 tabs.forEach(function(t) {
+                    var badge = E('span', {
+                        'id': 'cb-tab-badge-' + t.id,
+                        'class': 'cb-nav-badge',
+                        'style': 'display: none;'
+                    }, '');
+
                     var btn = E('button', {
                         'type': 'button',
                         'class': 'cb-nav-btn' + (t.id === activeTab ? ' is-active' : ''),
@@ -1531,7 +1672,10 @@ return view.extend({
                             try { sessionStorage.setItem('cheburnet_active_tab', t.id); } catch (e) {}
                             syncActiveTabState(rootNode);
                         }
-                    }, t.label);
+                    }, [
+                        E('span', {}, t.label),
+                        badge
+                    ]);
                     navBar.appendChild(btn);
                 });
                 var firstSec = boundNodes[0];
@@ -1547,21 +1691,18 @@ return view.extend({
             boundNodes.forEach(function(secNode) {
                 secNode.classList.toggle('cb-section-hidden', secNode.getAttribute('data-cb-tab') !== activeTab);
             });
+
+            if (typeof window.cheburUpdateTabBadges === 'function') {
+                window.cheburUpdateTabBadges();
+            }
         }
+
+        this._syncActiveTabState = syncActiveTabState;
 
         var origMapRender = m.render;
         m.render = function() {
             return Promise.resolve(origMapRender.apply(this, arguments)).then(function(mapNode) {
                 syncActiveTabState(mapNode);
-
-                if (window.MutationObserver && mapNode && !mapNode._cbTabObserver) {
-                    var observer = new MutationObserver(function() {
-                        syncActiveTabState(mapNode);
-                    });
-                    observer.observe(mapNode, { childList: true, subtree: true });
-                    mapNode._cbTabObserver = observer;
-                }
-
                 return mapNode;
             });
         };
@@ -1570,6 +1711,7 @@ return view.extend({
     },
 
     handleSaveApply: function(ev, mode) {
+        var self = this;
         if (document.activeElement && typeof document.activeElement.blur === 'function') {
             document.activeElement.blur();
         }
@@ -1583,6 +1725,9 @@ return view.extend({
                         setTimeout(function() {
                             ui.hideIndicator('saving-cheburnet');
                             ui.addNotification(null, E('p', {}, _('Настройки сохранены и применены')), 'info');
+                            if (typeof self._syncActiveTabState === 'function') {
+                                self._syncActiveTabState(document.querySelector('.cbi-map'));
+                            }
                             window.cheburRefreshDashboardUI();
                         }, 1200);
                     });
