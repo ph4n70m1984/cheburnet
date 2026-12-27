@@ -148,7 +148,7 @@ func ParseNodeURI(rawURI string, autoHWID bool, customHWID string) (*config.Gene
 		}
 		node.SNI = sni
 
-		node.Fingerprint = q.Get("fp")
+		node.Fingerprint = strings.TrimSpace(q.Get("fp"))
 		if node.Fingerprint == "" {
 			node.Fingerprint = "chrome"
 		}
@@ -233,7 +233,7 @@ func ParseNodeURI(rawURI string, autoHWID bool, customHWID string) (*config.Gene
 		if node.SNI == "" {
 			node.SNI = node.Address
 		}
-		node.Insecure = q.Get("insecure") == "1" || q.Get("allowInsecure") == "1"
+		node.Insecure = q.Get("insecure") == "1" || q.Get("allowInsecure") == "1" || q.Get("pinSHA256") != ""
 		node.ObfsType = q.Get("obfs")
 		node.ObfsPassword = q.Get("obfs-password")
 		node.PortRange = q.Get("mport")

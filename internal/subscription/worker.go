@@ -424,8 +424,8 @@ func (w *Worker) parseContent(body []byte, sub config.SubscriptionConfig, target
 			}
 
 			scanner := bufio.NewScanner(streamReader)
-			scanBuf := make([]byte, 32*1024)
-			scanner.Buffer(scanBuf, 64*1024)
+			scanBuf := make([]byte, 64*1024)
+			scanner.Buffer(scanBuf, 256*1024)
 
 			for scanner.Scan() {
 				line := strings.TrimSpace(scanner.Text())
@@ -448,11 +448,18 @@ func (w *Worker) parseContent(body []byte, sub config.SubscriptionConfig, target
 						continue
 					}
 					node, err := uri.ParseNodeURI(rawL, w.autoHWID, targetHWID)
-					if err == nil && node != nil {
+					if err != nil {
+						log.Printf("[subscription] WARN: skipped URI: %v (preview: %.80s)", err, rawL)
+						continue
+					}
+					if node != nil {
 						node.Tag = makeUniqueTag(node.Tag)
 						nodes = append(nodes, node)
 					}
 				}
+			}
+			if err := scanner.Err(); err != nil {
+				log.Printf("[subscription] WARN: scanner error while parsing %s: %v", safeHost(sub.URL), err)
 			}
 		}
 
